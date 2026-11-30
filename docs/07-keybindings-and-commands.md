@@ -86,6 +86,12 @@ pi TUI 的 Ctrl+X 系（复制）、Ctrl+D（删会话）等因终端环境差�
 3. **自定义冲突检测**：改键界面实时显示目标 chord 的占用（命令名 + 作用域），允许"抢占"并给被抢命令标黄（无键提示）；
 4. **保留字**：`Cmd+K`（面板）、`Cmd+W`（系统）、输入法键一律不可绑定；
 5. **平台差异**：macOS `Cmd` / Win&Linux `Ctrl` 基准；`Alt` 修饰保留给用户自定义。
+   实现上**内部 chord 一律用 `cmd` 表示平台主键**（默认键位表、命令注册与 localStorage
+   覆盖都按这个写）；`chordOf` / `keysFor` 在非 mac 上把 Ctrl 归一到 `cmd+`，
+   `displayChord` 再显示成 `Ctrl`。⚠️ 事件侧与键位字符串**必须走同一套归一**：
+   此前事件原样产出 `ctrl+w`、键位表写 `cmd+w`，Windows 上所有 `Cmd/Ctrl+X` 因此
+   静默失效（2026-11-30 用户报 Ctrl+W 关不了标签）。mac 上 `Ctrl` 是独立于 `⌘` 的
+   修饰键，``Ctrl+` `` 终端键保持不动。钉住它的是 `src/test/keymap-platform.test.tsx`。
 
 ## 4. 命令面板（palette）
 
