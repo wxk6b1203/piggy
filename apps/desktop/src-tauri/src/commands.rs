@@ -518,6 +518,8 @@ pub async fn perf_config_save(
     title_source: Option<String>,
     title_model: Option<String>,
     title_thinking: Option<String>,
+    // 新建空白会话是否在首轮结束后自动生成标题（默认开）。不传 = 保持既有值。
+    auto_title: Option<bool>,
     // 会话预览滚动条位置（off / left / right）。不传 = 保持既有值。
     transcript_rail: Option<String>,
     // 工作步骤展示档位（compact / standard / detailed / verbose，docs/04 §2.1.6）。
@@ -557,6 +559,10 @@ pub async fn perf_config_save(
                 crate::sessions::title::THINKING_LEVELS.join(" / ")
             ));
         }
+    }
+
+    if let Some(on) = auto_title {
+        cfg.auto_title = on;
     }
 
     if let Some(r) = transcript_rail.as_deref() {
@@ -1412,8 +1418,39 @@ async fn preview_access_gate(app: &AppHandle, state: &State<'_, AppState>, path:
     Ok(target_real)
 }
 
+/// 纯二进制识别（预览层用）：返回 `Some(原因)` 就该**不按文本打开**。
+///
+/// 判据（顺序即成本）：
+///   1. 前 8KB 有 NUL —— 文本文件不会有，命中最快、误判最低；
+///   2. 控制字符（除 `\t\n\v\f\r`）占比 > 10% —— 压缩/可执行文件常见；
+///   3. 整体不是合法 UTF-8 —— 真正的二进制，或 GBK 之类非 UTF-8 文本。
+///
+/// **不按扩展名判断**：`.class` 改个 `.txt` 后缀不该变成"能预览"，反过来纯文本
+/// 叫 `.bin` 也不该被拒。返回原因是为了让界面能说清"为什么打不开"。
+fn binary_reason(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let head = &bytes[..bytes.len().min(8192)];
+    if head.contains(&0) {
+        return Some("nul");
+    }
+    let suspicious = head.iter().filter(|&&b| b < 0x09 || (b > 0x0d && b < 0x20)).count();
+    if suspicious * 100 > head.len() * 10 {
+        return Some("control");
+    }
+    if std::str::from_utf8(bytes).is_err() {
+        return Some("non-utf8");
+    }
+    None
+}
+
 /// 文件预览读取（文本）：可信工作区直接放行；新工作区首次预览确认一次；
 /// home/temp 内非工作区文件逐文件确认；敏感目录硬拒。
+///
+/// 二进制文件**不当作文本打开**（2026-12-10 用户要求）：返回 `binary: true` +
+/// 原因，前端画一块"二进制文件"占位，不把乱码塞进 Monaco。以前这里直接
+/// `read_to_string`，用户点一个 `.class` 看到的是"读取失败（二进制文件?）"。
 #[tauri::command]
 pub async fn fs_preview_read(app: AppHandle, state: State<'_, AppState>, path: String) -> Result<Value, String> {
     let pb_real = preview_access_gate(&app, &state, &path).await?;
@@ -1421,18 +1458,32 @@ pub async fn fs_preview_read(app: AppHandle, state: State<'_, AppState>, path: S
     if md.len() > 5 * 1024 * 1024 {
         return Err("文件超过 5MB，暂不支持预览".into());
     }
-    let body = std::fs::read_to_string(&pb_real).map_err(|e| format!("读取失败（二进制文件?）: {e}"))?;
+    let bytes = std::fs::read(&pb_real).map_err(|e| format!("读取失败: {e}"))?;
     let mtime_ms = md
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as u64);
+    if let Some(reason) = binary_reason(&bytes) {
+        return Ok(serde_json::json!({
+            "path": path,
+            "size": md.len(),
+            "lines": 0,
+            // 前端按"有 content 才是文本"判断；这里给空串而不是 null，避免类型分叉
+            "content": "",
+            "binary": true,
+            "binaryReason": reason,
+            "mtimeMs": mtime_ms,
+        }));
+    }
+    let body = String::from_utf8(bytes).map_err(|e| format!("读取失败（不是 UTF-8 文本）: {e}"))?;
     Ok(serde_json::json!({
         "path": path,
         "size": md.len(),
         "lines": body.lines().count(),
-        "mtimeMs": mtime_ms,
         "content": body,
+        "binary": false,
+        "mtimeMs": mtime_ms,
     }))
 }
 
@@ -2155,6 +2206,25 @@ mod tests {
         assert!(preview_gate(home, &home.join(".pipelines").join("x.json")).is_ok());
         // 普通文件照常放行（"是否在工作区/home"由 preview_access_gate 判，不在这一层）
         assert!(preview_gate(home, &home.join("project").join("a.ts")).is_ok());
+    }
+
+    /// 纯二进制识别：NUL / 控制字符 / 非 UTF-8 都不按文本打开；普通源码与中文照常放行。
+    #[test]
+    fn binary_reason_rejects_only_non_text() {
+        // 文本（含中文 / 制表符 / 换行）不命中
+        assert_eq!(
+            binary_reason(b"fn main() {\n\tprintln!(\"\xe4\xbd\xa0\xe5\xa5\xbd\");\n}\n"),
+            None
+        );
+        assert_eq!(binary_reason(b""), None, "空文件是文本");
+        // NUL 是二进制最硬的判据（png/zip/class 的头部都有）
+        assert_eq!(binary_reason(&[0x89, b'P', b'N', b'G', 0, 0, 0]), Some("nul"));
+        // 控制字符占比过高
+        let controls = [0x01u8, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0b, 0x0e, 0x0f, 0x10];
+        assert_eq!(binary_reason(&controls), Some("control"));
+        // 非 UTF-8（GBK 中文的典型字节序列）
+        let gbk = [0xc4u8, 0xe3, 0xba, 0xc3]; // "你好" 的 GBK 编码
+        assert_eq!(binary_reason(&gbk), Some("non-utf8"));
     }
 
     /// 图片魔数闸门：只认真实 PNG/JPEG/GIF/WebP，文本/JSON 改后缀进不来。

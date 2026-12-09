@@ -62,6 +62,8 @@ const cfg: Record<string, unknown> = {
   title_source: 'both',
   title_model: null,
   title_thinking: null,
+  // 自动生成标题（默认开；设置页 reload 会把它同步进 appConfig store）
+  auto_title: true,
 };
 
 function prime(overrides: Record<string, unknown> = {}) {
@@ -100,6 +102,7 @@ function prime(overrides: Record<string, unknown> = {}) {
         if (a.titleSource !== undefined) cfg.title_source = a.titleSource;
         if (a.titleModel !== undefined) cfg.title_model = a.titleModel || null;
         if (a.titleThinking !== undefined) cfg.title_thinking = a.titleThinking || null;
+        if (a.autoTitle !== undefined) cfg.auto_title = a.autoTitle;
         return null;
       case 'session_dir_effective':
         return { dir: '/tmp/sessions', isCustom: false, raw: null, source: 'default' };
@@ -164,6 +167,7 @@ beforeEach(() => {
     title_source: 'both',
     title_model: null,
     title_thinking: null,
+    auto_title: true,
   });
   toastError.mockReset();
   toastSuccess.mockReset();
@@ -318,5 +322,19 @@ describe('标题模型：下拉 + 思考强度', () => {
     expect(q('[data-title-settings]')).toBeTruthy();
     // 认不出的值原样显示（不假装它是"高"）
     expect(domContainer().textContent).toContain('HIGH');
+  });
+
+  it('自动生成标题：默认开，关掉会写回 autoTitle=false', async () => {
+    prime();
+    mountDom(<GeneralSection />);
+    await flush();
+    const sw = q<HTMLButtonElement>('[data-auto-title-setting] .ant-switch');
+    expect(sw, '设置页没有「自动生成标题」开关').toBeTruthy();
+    expect(sw!.getAttribute('aria-checked'), '默认应当是开').toBe('true');
+    await act(async () => {
+      sw!.click();
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    expect(lastSavedTitle().autoTitle, '关掉开关没有写回 config').toBe(false);
   });
 });

@@ -189,17 +189,17 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
+    /* 存在还不够：目录/设备文件不能当启动器。Windows 没有可执行位，只看 is_file()；
+    Unix 再叠加任意执行位。把 `is_file()` 放进两个 cfg 分支（而不是提前 return）
+    是 clippy `needless_bool` 要求的形状，行为与旧写法一致。 */
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 

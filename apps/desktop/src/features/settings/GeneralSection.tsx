@@ -77,6 +77,10 @@ export function GeneralSection() {
   const setRailPlacement = useAppConfig((s) => s.setRailPlacement);
   const transcriptDetail = useAppConfig((s) => s.transcriptDetail);
   const setTranscriptDetail = useAppConfig((s) => s.setTranscriptDetail);
+  /* 新会话首轮结束后自动生成标题（docs/03 §2.16）。默认开；开关状态在 appConfig store ——
+     `lib/autoTitle` 在会话落定时读它，改完立刻对所有会话生效。 */
+  const autoTitle = useAppConfig((s) => s.autoTitle);
+  const setAutoTitle = useAppConfig((s) => s.setAutoTitle);
   const [busy, setBusy] = useState(false);
 
   const reload = useCallback(() => {
@@ -93,11 +97,13 @@ export function GeneralSection() {
       title_source?: string;
       title_model?: string | null;
       title_thinking?: string | null;
+      auto_title?: boolean;
     }>('perf_config_load')
       .then((c) => {
         setPerf({ max_workers: c.max_workers, idle_timeout_min: c.idle_timeout_min });
         setDelegation(c.subagent_delegation ?? false);
         if (c.permission_mode) setPerm(c.permission_mode);
+        if (typeof c.auto_title === 'boolean') setAutoTitle(c.auto_title);
         setTitleCfg({
           maxChars: c.title_max_chars ?? 25,
           source: c.title_source ?? 'both',
@@ -131,7 +137,7 @@ export function GeneralSection() {
         setDirInput(v.raw ?? '');
       })
       .catch(() => {});
-  }, []);
+  }, [setAutoTitle]);
 
   useEffect(reload, [reload]);
 
@@ -142,6 +148,8 @@ export function GeneralSection() {
     perf?: typeof perf;
     delegation?: boolean;
     title?: { maxChars: number; source: string; model: string; thinking: string };
+    /** 新会话首轮结束后自动生成标题 */
+    autoTitle?: boolean;
     /** 预览滚动条位置（off / left / right） */
     rail?: RailPlacement;
     /** 工作步骤展示档位（compact / standard / detailed / verbose） */
@@ -163,6 +171,7 @@ export function GeneralSection() {
         titleSource: patch.title?.source,
         titleModel: patch.title?.model,
         titleThinking: patch.title?.thinking,
+        autoTitle: patch.autoTitle,
         /* ⚠️ 这两项**总是**取当前 store 值：改设置页里任何别的开关时会把它们一起写回，
            而闭包里的值可能是这次渲染之前的（设置页开着不动、别处改了档位 → 一保存就写回旧值）。 */
         transcriptRail: patch.rail ?? useAppConfig.getState().railPlacement,
@@ -170,7 +179,12 @@ export function GeneralSection() {
       });
       // 改的是"新会话默认档位"，不是某个标签页的档位 —— 用专门的命令，不传 tabId
       if (patch.permissionMode) await cmd('pi_set_default_permission', { mode: patch.permissionMode });
-      toast.success('已保存（对新建会话生效；已在跑的会话需重启）');
+      /* 自动标题是**立刻生效**的（订阅者读 store，不需要新建/重启会话），
+         别套用下面那句"需重启"——那会让人以为开关没生效。 */
+      const onlyAutoTitle = patch.autoTitle !== undefined && Object.keys(patch).length === 1;
+      toast.success(
+        onlyAutoTitle ? '已保存（自动生成标题对之后完成的回合生效）' : '已保存（对新建会话生效；已在跑的会话需重启）',
+      );
       reload();
     } catch (e) {
       // 配置有问题就在这里报出来，而不是等用户开新会话才炸
@@ -390,6 +404,24 @@ export function GeneralSection() {
           而这一步的结果界面上看不到。
         </p>
       )}
+      {/* 自动生成标题（2026-12-10 用户要求，默认开）：
+          只有**新建的空白会话**在**第一轮结束后**自动起一次生成；历史会话打开时不动。
+          关闭只是不再自动发生，显式入口（右键 / ✎ / 命令面板）照旧可用。 */}
+      <div className="pg-settings-row" data-auto-title-setting>
+        <span className="pg-settings-label">自动生成标题</span>
+        <Switch
+          checked={autoTitle}
+          disabled={busy}
+          onChange={(v) => {
+            setAutoTitle(v);
+            void save({ autoTitle: v });
+          }}
+        />
+        <span className="pg-fg-dim">
+          新建的空白会话在第一轮对话结束后自动生成标题（默认开）。
+          关闭后仍可从会话右键菜单、✎ 图标或命令面板手动生成。
+        </span>
+      </div>
       <p className="pg-fg-dim pg-settings-note">
         生成时会新起一个一次性 pi 进程（<code>--no-session</code>），所以这段对话不会进会话转录。
         入口：会话行右键菜单、行上的 ✎ 图标、命令面板的「生成会话标题」。

@@ -44,7 +44,7 @@ import { MessageView } from './MessageView';
 import { todoBaselines, type TodoItem } from '@/lib/todoModel';
 import { foldRowInput, turnFolds, type TurnFold } from '@/lib/turnFold';
 import { editedCallsOf } from '@/lib/diff';
-import { baseName, resolveAgainst } from '@/lib/paths';
+import { baseName, normalizeSeparators, resolveAgainst } from '@/lib/paths';
 import type { ContentBlock } from '@piggy/pi-protocol';
 import { changedStatsOf } from '@/stores/messages';
 import { activeTurnOf, mergeRailItems, type RailSourceRow } from './turnRailItems';
@@ -302,10 +302,11 @@ export function Transcript({ tabId }: { tabId: string }) {
           ? (row.message as { content: ContentBlock[] }).content
           : []) as ContentBlock[];
         for (const c of editedCallsOf(blocks)) {
-          if (seen.has(c.path)) continue;
-          seen.add(c.path);
+          const path = normalizeSeparators(c.path);
+          if (seen.has(path)) continue;
+          seen.add(path);
           files.push({
-            path: c.path,
+            path,
             callId: c.callId,
             added: changeStats[c.callId]?.added ?? null,
             removed: changeStats[c.callId]?.removed ?? null,
@@ -323,6 +324,13 @@ export function Transcript({ tabId }: { tabId: string }) {
       if (files.length > 0 && tail) out.set(tail, files);
     }
     for (const fold of folds) {
+      /* 卡片是**回合尾**的摘要，只有这一轮真的结束了才画（DSH 的 `turnTail` 同理）。
+         正在跑的那一轮也有一堆 `edit` 调用：不拦的话卡片会在回答还在流的时候冒出来，
+         位置钉在"当前最后一行"，随后新行继续往下长 → 用户看到的是"聊到一半跳出一张
+         '已编辑 1 个文件'，答复却排在它下面"（2026-12-10 用户报）。
+         判据用 `closed`（= 段内没有流式行、也不在等提问回答），不是 `streaming`：
+         全局的 `streaming` 只说明"某个标签在跑"，这里要对齐的是**这一轮**的状态。 */
+      if (!fold.closed) continue;
       const files = collect(fold.start, fold.end);
       const tail = ids[fold.end];
       if (files.length > 0 && tail) out.set(tail, files);

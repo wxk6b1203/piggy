@@ -208,6 +208,14 @@ pub struct PerfConfig {
     /// 存字符串、由 `clamp()` 单独丢掉这一个字段，坏影响的半径就只有它自己。
     #[serde(default)]
     pub title_thinking: Option<String>,
+    /// 新建的空白会话在**第一轮结束后自动生成标题**（docs/03 §2.16，默认开）。
+    ///
+    /// 为什么默认开：侧栏标题的回落链是"名字 → 首条消息 → 文件名"，新会话在第一轮
+    /// 结束后仍显示一整段用户输入，220px 宽的侧栏里根本看不出是哪一件事。自动起一次
+    /// 一次性 pi 进程把这件"本该发生的事"做掉；不要的人可以在这里关掉（关掉只是不再
+    /// **自动**生成，右键/命令面板的显式入口照旧）。
+    #[serde(default = "default_auto_title")]
+    pub auto_title: bool,
     /// 会话预览滚动条放哪边（docs/04 §2.6）：`off` / `left` / `right`（默认）。
     #[serde(default)]
     pub transcript_rail: RailPlacement,
@@ -255,6 +263,11 @@ fn default_title_max_chars() -> u32 {
     crate::sessions::title::DEFAULT_MAX_CHARS
 }
 
+/// 自动生成标题**默认开**（见字段注释）。
+fn default_auto_title() -> bool {
+    true
+}
+
 /// 把 `"provider/modelId"` 拆开。只切第一个 `/`——模型 id 里可能含 `/`
 /// （`openrouter` 那类 `vendor/model` 形态），provider 名不会含。
 pub fn split_model_ref(s: &str) -> Option<(String, String)> {
@@ -289,6 +302,7 @@ impl Default for PerfConfig {
             title_source: crate::sessions::title::TitleStrategy::default(),
             title_model: None,
             title_thinking: None,
+            auto_title: default_auto_title(),
             transcript_rail: RailPlacement::default(),
             transcript_detail: TranscriptDetail::default(),
             bundled_plugins: default_bundled_plugins(),
@@ -441,6 +455,17 @@ mod tests {
         };
         cfg.clamp();
         assert_eq!(cfg.title_max_chars, crate::sessions::title::HARD_MAX_CHARS);
+    }
+
+    /// 自动生成标题**默认开**，且老配置（没有这个键）读出来也是开 ——
+    /// 用 `#[serde(default)]`（= false）会让升级后的老用户静默失去这个功能。
+    #[test]
+    fn auto_title_defaults_on_including_old_configs() {
+        assert!(PerfConfig::default().auto_title, "默认必须开（2026-12-10 用户要求）");
+        let cfg: PerfConfig = serde_json::from_str(r#"{"max_workers":3}"#).unwrap();
+        assert!(cfg.auto_title, "老配置没有 auto_title 字段时也该是开");
+        let cfg: PerfConfig = serde_json::from_str(r#"{"auto_title":false}"#).unwrap();
+        assert!(!cfg.auto_title, "显式关掉要能读出来");
     }
 
     /// 序列化出来的名字就是界面与 mock 用的那三个字面量。

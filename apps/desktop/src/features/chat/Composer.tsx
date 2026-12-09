@@ -12,6 +12,10 @@ import { useEffect, useRef, useState } from 'react';
 import { observeComposition } from '@/lib/keyboardComposition';
 import { toast } from '@/lib/feedback';
 import { cmd } from '@/lib/ipc';
+import {
+  COMPOSER_INPUT_MIN_H,
+  resizeComposerInputHeight,
+} from '@/lib/composerSize';
 import { fileToPendingImage, type PendingImage } from '@/lib/pendingImage';
 import { wakeIfNeeded } from '@/lib/sleep';
 import { windowEvents } from '@/lib/windowEvents';
@@ -68,6 +72,17 @@ export function SessionWorkspaceComposer({ tabId }: { tabId: string }) {
    */
   const [preview, setPreview] = useState<{ src: string; anchor: PreviewAnchor | null } | null>(null);
   const previewSizeRef = useRef<Record<string, { w: number; h: number }>>({});
+  /**
+   * 输入框的**手动高度**（`null` = 自动：随内容 1–6 行、上限由 CSS 的 max-height 管）。
+   *
+   * 2026-12-10 用户："输入框大小能够拉伸，在上面一端支持拉大、拉小，并且有一个最大高度限制"。
+   * 拖顶边把手时写这个值；双击把手的恢复动作就是置回 `null`。
+   * 存 px 而不是行数：写入与读取的都是实际几何，避免"行高变了高度就跳"。
+   */
+  const [inputHeight, setInputHeight] = useState<number | null>(null);
+  const [resizing, setResizing] = useState(false);
+  /** 拖动起点（`startY` = 按下时的指针 y；`startH` = 当时的输入框高度） */
+  const resizeRef = useRef<{ startY: number; startH: number } | null>(null);
   const queueRows = useQueue((s) => s.tabs[tabId]?.rows.length ?? 0);
   const pausedRows = useQueue((s) => s.tabs[tabId]?.paused.length ?? 0);
 
@@ -346,6 +361,53 @@ export function SessionWorkspaceComposer({ tabId }: { tabId: string }) {
     return { x: e.clientX, y: e.clientY, w: size.w, h: size.h };
   };
 
+  /* ── 顶边拖拽调高（2026-12-10 用户要求）────────────────────────────────
+     拖动改变的是 **textarea 的高度**（工具行与 dock 不动），上下限在
+     `lib/composerSize.ts`（36 / 336，与 CSS 的 min/max-height 同值）。
+     指针捕获让鼠标移出把手、甚至移出卡片时仍然继续跟随（真实浏览器里
+     `setPointerCapture` 可用；jsdom 没有它就跳过，测试直接往把手上派事件）。 */
+  const measuredInputHeight = (): number => {
+    const h = areaRef.current?.getBoundingClientRect().height ?? 0;
+    return h > 0 ? h : (inputHeight ?? COMPOSER_INPUT_MIN_H);
+  };
+
+  const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || e.isPrimary === false) return;
+    e.preventDefault();
+    e.stopPropagation();
+    resizeRef.current = { startY: e.clientY, startH: measuredInputHeight() };
+    setResizing(true);
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      /* jsdom / 老 webview：没有捕获也能工作，只是移出把手就断（测试不依赖它） */
+    }
+  };
+
+  const moveResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    const start = resizeRef.current;
+    if (!start) return;
+    setInputHeight(resizeComposerInputHeight(start.startH, e.clientY - start.startY));
+  };
+
+  const endResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!resizeRef.current) return;
+    resizeRef.current = null;
+    setResizing(false);
+    try {
+      e.currentTarget.releasePointerCapture?.(e.pointerId);
+    } catch {
+      /* 没捕获过就没什么可释放的 */
+    }
+  };
+
+  /** 键盘可达：↑ 变高、↓ 变矮（每次 16px）；双击 = 恢复自动高度。 */
+  const onResizeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+    e.preventDefault();
+    setInputHeight(resizeComposerInputHeight(measuredInputHeight(), e.key === 'ArrowUp' ? -16 : 16));
+  };
+
   return (
     <div className="pg-composer" onDragOver={(e) => e.preventDefault()} onDrop={onDrop}>
       <ImageLightbox src={lightbox} onClose={() => setLightbox(null)} alt="待发送图片" />
@@ -412,11 +474,30 @@ export function SessionWorkspaceComposer({ tabId }: { tabId: string }) {
           空队列自己返回 null，所以这里不需要条件渲染。 */}
       <QueueDock tabId={tabId} running={streaming} />
 
-      <div className="pg-composer-card">
+      <div className="pg-composer-card" data-resizing={resizing || undefined}>
+        {/* 顶边拖拽把手：整条边都可抓，中间那条短线只在 hover/拖动/聚焦时显形。
+            放在卡片内、绝对定位 —— 不占 flex 流，也不改变现有的 8px 内边距节奏。 */}
+        <div
+          className="pg-composer-resize"
+          data-composer-resize=""
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="调整输入框高度"
+          title="拖动调整输入框高度（双击恢复自动高度）"
+          tabIndex={0}
+          onPointerDown={startResize}
+          onPointerMove={moveResize}
+          onPointerUp={endResize}
+          onPointerCancel={endResize}
+          onLostPointerCapture={endResize}
+          onDoubleClick={() => setInputHeight(null)}
+          onKeyDown={onResizeKeyDown}
+        />
         <div className="pg-composer-box">
           <textarea
             ref={areaRef}
             className="pg-composer-input"
+            style={inputHeight !== null ? { height: inputHeight } : undefined}
             value={text}
             placeholder={composerPlaceholder({
               streaming,

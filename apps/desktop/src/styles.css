@@ -43,7 +43,12 @@ body {
 .pg-workspace {
   display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden;
   background: var(--pg-bg-app);
+  /* 输入卡与转录共用的"滚动条留白"：让两列在开/关预览滚动条时**同步**收放，
+     否则输入卡会比正文宽出一条滚动条的位置（用户要求两者同宽）。 */
+  --pg-rail-clearance: 0px;
 }
+.pg-workspace[data-rail-side='left'],
+.pg-workspace[data-rail-side='right'] { --pg-rail-clearance: 44px; }
 /* 预览滚动条（docs/04 §2.6）。外壳是滚动容器的**兄弟**：滚动条自己不能跟着内容滚走。
    `data-rail-side` 决定两侧额外的留白——**两边一起加**，正文列才仍然居中
    （用户要求：除了滚动条之外主体还是居中的）。 */
@@ -252,8 +257,9 @@ body {
   .pg-shimmer-decoration { display: none; }
   .pg-shimmer-sweep, .pg-shimmer-highlight { animation: none; }
 }
-/* 内容轴：DSH clamp(680px, col*0.64, 920px)——用百分比近似同一观感 */
-.pg-transcript > * { max-width: 920px; margin-left: auto; margin-right: auto; }
+/* 内容轴：DSH clamp(680px, col*0.64, 920px)——用百分比近似同一观感。
+   宽度令牌与输入卡共用（`--pg-transcript-content-w`），两处必须一样。 */
+.pg-transcript > * { max-width: var(--pg-transcript-content-w); margin-left: auto; margin-right: auto; }
 /* 转录行的**垂直节奏**：所有行统一 6px 上下（相邻两行之间 12px）。
    DSH 的 flow gap 是 6px（process 行）/ 12px（response 行两侧），转录行之间的实际间距
    就是 12px；而 Piggy 这边此前是"谁有 margin 算谁的"——`.pg-message` 16px、`.pg-user-row`
@@ -803,7 +809,9 @@ body {
 /* Composer（DSH InputBar.module.css，docs/12 §3.8 —— 几何逐条照抄） */
 .pg-composer {
   flex: none; display: flex; flex-direction: column; align-items: center;
-  padding: 0 var(--pg-sp-6) var(--pg-sp-1);
+  /* 横向留白与 `.pg-transcript` 一致：正文列 920px 上限 + 预览滚动条的 44px 让位。
+     两处对齐之后，输入卡的外沿正好落在转录内容列上（2026-12-10 用户要求）。 */
+  padding: 0 calc(var(--pg-sp-6) + var(--pg-rail-clearance, 0px)) var(--pg-sp-1);
   background: var(--pg-bg-app);
 }
 
@@ -908,6 +916,26 @@ body {
   color: var(--pg-fg); caret-color: var(--pg-accent);
 }
 .pg-composer-input::placeholder { color: var(--pg-fg-caption); }
+/* 顶边拖拽条（2026-12-10 用户："在上面一端支持拉大、拉小，并且有一个最大高度限制"）。
+   整条顶边都是命中区（8px 高），中间那条 28×3 的把手只在 hover / 拖动 / 键盘聚焦时
+   显形 —— 常驻会像一根多余的分隔线。`touch-action: none` 让触控板/触摸不把拖动
+   当成页面滚动；`z-index` 保证它压在 textarea 的内边距上（textarea 仍可正常点选文字，
+   只有最上面 8px 归把手）。 */
+.pg-composer-resize {
+  position: absolute; top: 0; left: 12px; right: 12px; height: 8px; z-index: 2;
+  display: flex; align-items: center; justify-content: center;
+  cursor: ns-resize; touch-action: none;
+}
+.pg-composer-resize::after {
+  content: ''; width: 28px; height: 3px; border-radius: 2px;
+  background: var(--pg-border-l2); opacity: 0; transition: opacity 120ms ease;
+}
+.pg-composer-card:hover .pg-composer-resize::after,
+.pg-composer-resize:focus-visible::after,
+.pg-composer-card[data-resizing] .pg-composer-resize::after { opacity: 1; }
+.pg-composer-resize:focus-visible { outline: 2px solid var(--pg-accent); outline-offset: -2px; }
+/* 拖动期间整张卡都别跟着选中文字 */
+.pg-composer-card[data-resizing] { user-select: none; }
 /* .row：gap12 / padding 2 8 6 */
 .pg-composer-tools {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
@@ -1523,6 +1551,17 @@ body {
 .pg-preview-tool:hover:not(:disabled) { color: var(--pg-fg); background: var(--pg-hover); }
 .pg-preview-tool:disabled { color: var(--pg-fg-faint); cursor: default; }
 .pg-preview-tool[aria-pressed='true'] { color: var(--pg-accent); }
+/* 二进制占位：不把字节当文本打开（2026-12-10 用户要求）。
+   几何与 `.pg-missing` 同族（居中、留白），但多一行"为什么"和大小。 */
+.pg-preview-binary {
+  height: 100%; box-sizing: border-box;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: var(--pg-sp-3); padding: var(--pg-sp-6);
+  color: var(--pg-fg-dim); text-align: center;
+}
+.pg-preview-binary-title { color: var(--pg-fg-secondary); font-size: var(--pg-fs-13); }
+.pg-preview-binary-note { font-size: var(--pg-fs-12); line-height: var(--pg-lh-12); }
+.pg-preview-binary-meta { color: var(--pg-fg-caption); font-size: var(--pg-fs-11); }
 /* 代码区：圆角 0、底透明（露出面板底色），与 DSH 侧栏覆盖一致 */
 .pg-preview-body { flex: 1; min-height: 0; position: relative; }
 .pg-preview-meta {

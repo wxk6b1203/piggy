@@ -28,11 +28,19 @@ interface AppConfigState {
   railPlacement: RailPlacement;
   /** 工作步骤展示档位（默认 standard：与 DSH 的 Desktop 默认一致） */
   transcriptDetail: TranscriptDetail;
+  /**
+   * 新建的空白会话在**第一轮结束后自动生成标题**（docs/03 §2.16，默认开）。
+   *
+   * 放在这个 store 里而不是设置页本地：`lib/autoTitle` 在**所有**会话的流式结束事件上
+   * 读它，设置页改完必须立刻生效，不能等重开设置页。
+   */
+  autoTitle: boolean;
   loaded: boolean;
   load(): Promise<void>;
   /** 设置页保存成功后调用：把新值推给所有订阅者（不重新拉 IPC） */
   setRailPlacement(p: RailPlacement): void;
   setTranscriptDetail(d: TranscriptDetail): void;
+  setAutoTitle(on: boolean): void;
 }
 
 /** 认不出的值收回默认档（与 Rust `RailPlacement` 的 `#[serde(other)]` 同义）。 */
@@ -60,14 +68,20 @@ function coerceDetail(v: unknown): TranscriptDetail {
 export const useAppConfig = create<AppConfigState>()((set) => ({
   railPlacement: 'right',
   transcriptDetail: 'standard',
+  autoTitle: true,
   loaded: false,
 
   async load() {
     try {
-      const c = await cmd<{ transcript_rail?: string; transcript_detail?: string }>('perf_config_load');
+      const c = await cmd<{ transcript_rail?: string; transcript_detail?: string; auto_title?: boolean }>(
+        'perf_config_load',
+      );
       set({
         railPlacement: coerceRail(c?.transcript_rail),
         transcriptDetail: coerceDetail(c?.transcript_detail),
+        /* 读不到 / 类型不对 → 保持默认**开**（与 Rust `PerfConfig::default` 一致）：
+           静默变成"关"会让用户升级后以为功能消失了。 */
+        autoTitle: typeof c?.auto_title === 'boolean' ? c.auto_title : true,
         loaded: true,
       });
     } catch {
@@ -82,6 +96,10 @@ export const useAppConfig = create<AppConfigState>()((set) => ({
 
   setTranscriptDetail(d) {
     set({ transcriptDetail: coerceDetail(d) });
+  },
+
+  setAutoTitle(on) {
+    set({ autoTitle: on === true });
   },
 }));
 

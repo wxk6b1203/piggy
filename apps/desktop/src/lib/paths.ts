@@ -24,6 +24,40 @@ function trimmedLength(p: string): number {
   return end;
 }
 
+/**
+ * 这条路径该用反斜杠吗（Windows 风格）。
+ *
+ * 判据优先级：盘符 / UNC → 是；以 `/` 开头 → 否（POSIX 绝对路径，即使混进一个
+ * 反斜杠也按 POSIX 归位）；以 `\` 开头 → 是（Windows 根相对）；否则只要出现过
+ * 反斜杠就按 Windows 处理（工具参数里最常见的是 `src\main\A.java`）。
+ */
+function usesBackslash(p: string): boolean {
+  if (/^[A-Za-z]:/.test(p) || p.startsWith('\\\\')) return true;
+  if (p.startsWith('/')) return false;
+  return p.includes('\\');
+}
+
+/**
+ * 把路径里的分隔符统一成同一种。
+ *
+ * ## 为什么需要它（Windows 真机上看得见）
+ *
+ * 一份路径的两个来源，分隔符习惯相反：
+ *   - 会话 cwd 来自 Rust `PathBuf`，Windows 上是 `C:\Users\x\proj`（反斜杠）；
+ *   - 工具参数 / 模型写出来的相对路径通常是 `src/main/A.java`（正斜杠）。
+ *
+ * 直接拼起来就是 `C:\Users\x\proj/src/main/A.java` —— 文件系统认，但界面上难看，
+ * 复制到别处也带着两种斜杠。右栏文件树过去就是 `` `${dir}/${name}` `` 这么拼的
+ * （2026-12-10 用户报「Windows 下会出现混合目录分隔符」），所以**拼路径前先归一**。
+ *
+ * @param p - 平台原生或工具参数里的路径
+ * @returns 只有一种分隔符的路径（空串原样返回）
+ */
+export function normalizeSeparators(p: string): string {
+  if (!p) return p;
+  return usesBackslash(p) ? p.replace(/\//g, '\\') : p.replace(/\\/g, '/');
+}
+
 /** 取路径最后一段（basename）。末尾分隔符忽略：`/a/b/` → `b`。 */
 export function baseName(p: string): string {
   const end = trimmedLength(p);
@@ -34,11 +68,14 @@ export function baseName(p: string): string {
 
 /** 拆成 `{ dir, name }`；`dir` 保留末尾分隔符（界面要把目录部分灰显）。 */
 export function splitPath(p: string): { dir: string; name: string } {
-  const end = trimmedLength(p);
-  if (end === 0) return { dir: p, name: '' };
-  const cut = lastSeparator(p.slice(0, end));
-  if (cut < 0) return { dir: '', name: p };
-  return { dir: p.slice(0, cut + 1), name: p.slice(cut + 1, end) };
+  /* 先归一：界面直接把 `dir` 画在面包屑上，混合分隔符会原样露出来
+     （例：`C:\Users\x\proj/src/`）。归一之后仍保留末尾分隔符。 */
+  const normalized = normalizeSeparators(p);
+  const end = trimmedLength(normalized);
+  if (end === 0) return { dir: normalized, name: '' };
+  const cut = lastSeparator(normalized.slice(0, end));
+  if (cut < 0) return { dir: '', name: normalized };
+  return { dir: normalized.slice(0, cut + 1), name: normalized.slice(cut + 1, end) };
 }
 
 /** 是不是绝对路径（POSIX 的 `/`、Windows 的 `C:\` 与 UNC 的 `\\`）。 */
@@ -53,15 +90,30 @@ export function isAbsolutePath(p: string): boolean {
  * 工具参数里的路径两种都可能出现：`src/stores/messages.ts`（相对会话 cwd）与
  * `/tmp/render-test.py`（绝对）。预览面板读文件用的是绝对路径，所以这里补一层解析。
  *
+ * **结果只含一种分隔符**：Windows 的 cwd 用反斜杠，而相对路径通常写成正斜杠，
+ * 不归一就会拼出 `C:\proj/src/a.ts`（2026-12-10 用户报的就是这个）。绝对路径同理
+ * （pi 出来的绝对路径也可能是混合的），这里顺手归一。
+ *
  * @param cwd - 会话工作目录；拿不到时只能原样返回（预览会报"读不到"）
  * @param path - 工具参数里的路径
  */
 export function resolveAgainst(cwd: string | null | undefined, path: string): string {
   if (!path) return path;
-  if (isAbsolutePath(path)) return path;
+  if (isAbsolutePath(path)) return normalizeSeparators(path);
   if (!cwd) return path;
-  const sep = cwd.includes('\\') && !cwd.includes('/') ? '\\' : '/';
-  return cwd.replace(/[\\/]+$/, '') + sep + path.replace(/^\.?[\\/]/, '');
+  const normalizedCwd = normalizeSeparators(cwd);
+  const sep: '/' | '\\' = normalizedCwd.includes('\\') ? '\\' : '/';
+  const base = normalizedCwd.replace(/[\\/]+$/, '');
+  /* 去掉相对路径开头的 `./` 与分隔符（可能叠了多层），再把内部的分隔符统一。
+     不能用一条正则全收：`././a` 需要反复剥，`/a` 与 `.\a` 都要处理。 */
+  let rel = path;
+  for (;;) {
+    if (rel.startsWith('./') || rel.startsWith('.\\')) rel = rel.slice(2);
+    else if (rel.startsWith('/') || rel.startsWith('\\')) rel = rel.slice(1);
+    else break;
+  }
+  rel = rel.replace(/[\\/]+/g, sep);
+  return `${base}${sep}${rel}`;
 }
 
 /** 超长路径折中的上限（字符数）；超过就掐中间，两端都留着。 */

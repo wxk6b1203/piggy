@@ -50,6 +50,8 @@ const appCfg: {
   pi_source: string;
   pi_path: string | null;
   subagent_delegation: boolean;
+  /** 新建空白会话首轮结束后自动生成标题（Rust `PerfConfig.auto_title`，默认开） */
+  auto_title: boolean;
 } = {
   max_workers: 8,
   idle_timeout_min: 10,
@@ -57,6 +59,7 @@ const appCfg: {
   pi_source: 'system',
   pi_path: null,
   subagent_delegation: false,
+  auto_title: true,
 };
 
 let mockTabSeq = 0;
@@ -1043,6 +1046,10 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
     if (a.subagentDelegation !== undefined) {
       appCfg.subagent_delegation = Boolean(a.subagentDelegation);
     }
+    // 自动生成标题（不传 = 保持既有值，与真机的读-改-写语义一致）
+    if (a.autoTitle !== undefined) {
+      appCfg.auto_title = Boolean(a.autoTitle);
+    }
     // 标题那几项**真的写进去**：以前 mock 把这一段整个丢掉了，于是设置页在 mock 下
     // "改完再读回来还是默认值"——门禁也就永远核对不了"选完模型到底存了什么"。
     if (a.titleMaxChars !== undefined) mockTitleCfg.maxChars = Number(a.titleMaxChars);
@@ -1536,6 +1543,25 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
     // 而不是所有文件都吐同一段文本（那会让高亮相关的回归悄无声息地漏掉）。
     const path = String(a.path);
     const ext = path.split('.').pop()?.toLowerCase() ?? '';
+    /* 二进制：**照抄真机**（`commands.rs::binary_reason`）——不把字节当文本返回。
+       以前 mock 对 .class / .zip 也吐一行 `// path`，于是预览面板在浏览器门禁里永远
+       走不到"二进制占位"这一支（真机用户点 .class 才会踩到），等于没覆盖。 */
+    const binaryExt = new Set([
+      'class', 'jar', 'zip', 'gz', 'tar', '7z', 'rar',
+      'png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'bmp',
+      'exe', 'dll', 'so', 'dylib', 'bin', 'wasm', 'pdf', 'woff', 'woff2', 'ttf',
+    ]);
+    if (binaryExt.has(ext)) {
+      return {
+        path,
+        size: 4096,
+        lines: 0,
+        content: '',
+        binary: true,
+        binaryReason: 'nul',
+        mtimeMs: Date.now(),
+      };
+    }
     const samples: Record<string, string> = {
       ts: `// mock 预览内容\nexport interface Live {\n  tabId: string;\n}\n\nexport function liveFor(tabId: string): Live {\n  return { tabId };\n}\n`,
       tsx: `import { useState } from 'react';\n\nexport function Counter() {\n  const [n, setN] = useState(0);\n  return <button onClick={() => setN(n + 1)}>{n}</button>;\n}\n`,

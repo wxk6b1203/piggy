@@ -198,7 +198,7 @@ pub struct TabDescriptor {
 | `auth.rs` | `~/.pi/agent/auth.json` | 按 provider 读写 API Key / OAuth 凭据（呈现时脱敏）；删除 = logout |
 | `models.rs` | `~/.pi/agent/models.json` | 自定义 provider/模型表单化编辑（baseUrl/api/compat/cost…），保留未知字段 |
 | `settings.rs` | `~/.pi/agent/settings.json` + `<cwd>/.pi/settings.json` | 表单化常用项 + 原始 JSON 编辑器；读时合并视图、写时明确目标层级（pi 规则：项目覆盖全局） |
-| `app.rs` | `~/.piggy/layout.json` · `config.json` | 工作区布局、键位、外观、worker 上限、空闲回收时长、piPath 等（**绝不存密钥**） |
+| `app.rs` | `~/.piggy/layout.json` · `config.json` | 工作区布局、键位、外观、worker 上限、空闲回收时长、piPath、标题生成配置（含 `auto_title` 开关）等（**绝不存密钥**） |
 
 - 全部**原子写**（tmp + rename），写前备份 `.bak`；JSON 解析失败时进入只读模式 + 提示（保护用户手编内容）；
 - OAuth 订阅登录（Claude/ChatGPT/Copilot 等 `/login` 流程）：**M1 阶段**由 GUI 检测 `auth.json` 变化自动刷新状态，登录动作引导用户在终端跑一次 `pi`；**M4** 内嵌 PTY 终端页签（xterm.js）直接在 GUI 内执行 `pi /login`（01 §3.6）。
@@ -450,6 +450,26 @@ DSH 用 UTF-8 字节（`maxTitleBytes` 默认 80），于是"20 字节"在中文
 这是这块最可能造成的数据损坏。生成失败的原因（密钥过期、模型名写错）取自 pi 的
 stderr 最后一行。
 
+#### 首轮结束后自动生成（`auto_title`，默认开）
+
+2026-12-10 用户要求："新建的空白对话，在第一轮对话完成后，自动生成标题（这个用开关来
+控制是否有这个功能，默认开）。"
+
+- **候选**只有**新建**的会话（`openSessionTabOptimistic` 没有 `sessionPath` 的那一支，
+  含首屏 `createFreshTab`）：`lib/autoTitle.ts` 在 `createTabGuarded` 返回后登记 tabId。
+  打开历史会话（哪怕没名字）不登记 —— 用户要的是"新对话起个名"，不是批量重命名老会话。
+- **触发**是状态翻转，不是 `message_end`：订阅 `stores/messages` 的 `streaming → false`，
+  避免在 `pi:frame` 落地路径上做副作用（AGENTS.md 的前端红线）。触发时要求这一轮
+  **正常完成**（有用户消息、最后一条助手行不是 aborted/error/中断落地）；失败或中止的回合
+  不生成，用户重试后的第一个成功回合再补。
+- **不覆盖用户选择**：`sessionName` 不是占位名 `新会话`（= 已手动改名 / 打开的就是有名字的
+  会话）时跳过；发起过（成功或失败）就记进 `attempted`，不会每轮都起一次 pi 进程。
+- 自动路径**不弹 toast**（不是用户点的动作），失败只 `console.warn`；成功后走与显式入口
+  同一条漏斗：`applySessionName` + `useSessions.load()`（标签页标题、会话头部、侧栏一起变）。
+- 设置项在「通用设置 › 自动生成标题」（`useAppConfig.autoTitle`，启动时从
+  `perf_config_load.auto_title` 读、改完立刻对之后的落定生效）。
+  关掉只关闭**自动**，右键菜单 / ✎ / 命令面板的显式入口照旧。
+
 模型选择（`pick_model`，纯函数）：设置覆盖 > 会话最后一次 `model_change` > 都不给
 （让 pi 用默认）。**成对生效**——只给一半会退化成错配组合，宁可都不传。
 
@@ -569,6 +589,13 @@ GPLv3 §0 给「Appropriate Legal Notices」下了定义：交互界面必须显
   在 Unix 上产生完全相同的字符串），所以由 `tests/path_separators.rs` 静态守：
   扫 `src/**/*.rs`，注释、`join("/")` 归一化、含空格的显示分隔符、`#[cfg(test)]` 之后的
   夹具都豁免；
+- **界面侧拼路径同样只走一个出口**（2026-12-10 用户报「Windows 下会出现混合目录分隔符」）：
+  Rust 传来的 cwd 是平台原生的（Windows 反斜杠），工具参数里的相对路径却常是正斜杠，
+  直接拼就得到 `C:\proj/src/A.java`。`lib/paths.ts` 的 `resolveAgainst` 负责"补绝对路径 +
+  统一分隔符"，右栏文件树的 `resolveAgainst(dir, entry.name)` 就是它的调用点（旧代码是
+  `` `${dir}/${name}` ``）；`splitPath` 在**展示前**也过 `normalizeSeparators`，面包屑不会
+  露出两种斜杠。判定规则：盘符 / UNC → `\`；以 `/` 开头 → `/`；否则出现过 `\` 就当 Windows。
+  `test/paths.test.ts` 覆盖 Windows cwd + 正斜杠相对路径、混合绝对路径与无 cwd 三组；
 - **主目录未知 = 拒绝服务而不是降级**：`fs_preview_read` 直接报错（沙箱不能"看不见就当没限制"），
   `agent_dir` 给相对 `.pi/agent` 并打一行警告。
 
@@ -580,7 +607,9 @@ GPLv3 §0 给「Appropriate Legal Notices」下了定义：交互界面必须显
   系统临时目录内、工作区外的文件逐文件**原生确认**（`ui_confirm`）；其它位置直接拒。
   `.pi`/`.ssh`/`.aws`/`.gnupg` 与实际 `PI_CODING_AGENT_DIR` 是**硬拒绝**，确认框也不给。
   判定前把 home、temp 与目标都 canonicalize。**确认发生在首次预览**，不是建 tab 时——
-  用户不再为每个新会话弹框。
+  用户不再为每个新会话弹框。读到内容前先过 `binary_reason`（NUL / 控制字符 > 10% /
+  非 UTF-8）：二进制返回 `binary:true` + 原因、**不回内容**，前端画占位而不是把乱码塞进
+  Monaco（2026-12-10 用户要求，见 12 §6.5）。
 - `fs_list_dir`：参数是 **`tab_id`**，root 由 Rust 从 registry 取（不再接受前端传的
   `root`）；边界判定为 `ensure_within_resolved`（穿透符号链接/junction）。
 - `fs_image_data`：替代 `assetProtocol` 的图片读取——同一套工作区/确认/敏感目录闸门，

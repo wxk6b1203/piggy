@@ -7,7 +7,7 @@
  * `C:\Users\x\proj` 会被当成一段，项目分组标题/标签页标题直接显示整条路径。
  */
 import { describe, expect, it } from 'vitest';
-import { PATH_DISPLAY_MAX, abbreviatePath, baseName, lastSeparator, resolveAgainst, splitPath } from '@/lib/paths';
+import { PATH_DISPLAY_MAX, abbreviatePath, baseName, lastSeparator, normalizeSeparators, resolveAgainst, splitPath } from '@/lib/paths';
 
 describe('baseName（POSIX 与 Windows 路径都要认）', () => {
   it('POSIX 路径', () => {
@@ -51,6 +51,29 @@ describe('lastSeparator / splitPath', () => {
     // 末尾分隔符先忽略：`/a/b/` 的末段是 `b`，它的目录是 `/a/`
     expect(splitPath('/a/b/')).toEqual({ dir: '/a/', name: 'b' });
   });
+
+  it('混合分隔符先归一：界面面包屑不再露出两种斜杠', () => {
+    expect(splitPath('C:\\Users\\x/proj/src/A.java')).toEqual({
+      dir: 'C:\\Users\\x\\proj\\src\\',
+      name: 'A.java',
+    });
+    expect(splitPath('/Users/x\\proj/src/A.java')).toEqual({ dir: '/Users/x/proj/src/', name: 'A.java' });
+  });
+});
+
+describe('normalizeSeparators（拼路径前先归一）', () => {
+  it('Windows（盘符 / 反斜杠 / UNC）统一成反斜杠', () => {
+    expect(normalizeSeparators('C:\\proj/src/a.ts')).toBe('C:\\proj\\src\\a.ts');
+    expect(normalizeSeparators('c:/proj/src/a.ts')).toBe('c:\\proj\\src\\a.ts');
+    expect(normalizeSeparators('\\\\server\\share/src/a.ts')).toBe('\\\\server\\share\\src\\a.ts');
+  });
+
+  it('POSIX 统一成正斜杠（以 / 开头时即使混进反斜杠也不改成 Windows 风格）；空串原样', () => {
+    expect(normalizeSeparators('/Users/x/proj/src/a.ts')).toBe('/Users/x/proj/src/a.ts');
+    expect(normalizeSeparators('/Users/x\\proj/src/a.ts')).toBe('/Users/x/proj/src/a.ts');
+    expect(normalizeSeparators('src\\main/A.java')).toBe('src\\main\\A.java');
+    expect(normalizeSeparators('')).toBe('');
+  });
 });
 
 describe('会话分组标题（Windows 上过去会显示整条路径）', () => {
@@ -71,10 +94,20 @@ describe('resolveAgainst', () => {
     expect(resolveAgainst('C:\\Users\\x\\proj', 'src\\a.ts')).toBe('C:\\Users\\x\\proj\\src\\a.ts');
   });
 
-  it('绝对路径原样返回（POSIX / Windows 盘符 / UNC）', () => {
+  it('Windows cwd + 正斜杠相对路径（工具参数的常见形态）不再拼出混合分隔符', () => {
+    // 2026-12-10 用户报的症状：`C:\\…\\proj/src/main/A.java`
+    expect(resolveAgainst('C:\\Users\\x\\proj', 'src/main/A.java')).toBe('C:\\Users\\x\\proj\\src\\main\\A.java');
+    expect(resolveAgainst('C:\\Users\\x\\proj\\', './src/a.ts')).toBe('C:\\Users\\x\\proj\\src\\a.ts');
+    expect(resolveAgainst('C:\\', 'src/a.ts')).toBe('C:\\src\\a.ts');
+    // 重复分隔符与 `././` 都收掉
+    expect(resolveAgainst('C:\\p', '././src//a.ts')).toBe('C:\\p\\src\\a.ts');
+  });
+
+  it('绝对路径原样返回（POSIX / Windows 盘符 / UNC），混合的顺手归一', () => {
     expect(resolveAgainst('/Users/x/proj', '/tmp/a.py')).toBe('/tmp/a.py');
     expect(resolveAgainst('C:\\p', 'D:\\other\\a.ts')).toBe('D:\\other\\a.ts');
     expect(resolveAgainst('/p', '\\\\server\\share\\a.ts')).toBe('\\\\server\\share\\a.ts');
+    expect(resolveAgainst('C:\\p', 'D:/other/a.ts')).toBe('D:\\other\\a.ts');
   });
 
   it('没有 cwd 时原样返回（预览会老实报读不到，不编一个路径）', () => {

@@ -722,6 +722,13 @@ DSH 里这是**回合尾部的卡片**，属于独立包 `ui-deliverables`（不
 > 不弹一个"没有差异"的空视图。头部提示语相应改成「打开文件」，两个热区都有
 > `aria-label` 说明它开什么（`features/chat/ChangedFiles.tsx`）。
 
+> **Piggy 的出现时机（2026-12-10 用户报）**：卡片只属于**已经结束的回合**，判据是
+> `TurnFold.closed`（段内没有流式行、不在等提问回答），**不是**全局 `streaming`。
+> 旧实现把正在跑的那一轮也收进来：回答还在流的时候卡片先冒出来、钉在"当前最后一行"，
+> 随后新行继续往下长 —— 用户看到的是"聊到一半跳出一张『已编辑 N 个文件』，答复排在它下面"。
+> 现在正在跑的那一轮不画（哪怕它已经有 `edit` 调用），落定后下一次提交才出现；
+> 前一轮已结束、后一轮在跑时，前一轮的卡片照常显示。`test/changed-files-timing.test.tsx` 锁住。
+
 DOM（`ChangedFiles.tsx:49-91`）：
 
 ```
@@ -960,6 +967,14 @@ div.root[.hero]
 > "可继续的子会话"（`interruptible = running && continuable`）时出现，Piggy 的输入卡没有
 > 子会话概念。⚠️ 这两个图标都别换成 codicon：`debug-stop` / `primitive-square` 是**描边**
 > 方块，压在强调色圆底上只剩 1px 线（截图对比过）。
+
+> **Piggy 落地（2026-12-10）：可拖拽高度 + 与正文同宽**。DSH 的输入区高度由内容
+> 自动撑开（`.scroll { max-height: 336px }`）；Piggy 在这个上限内再加一条**顶边拖拽**
+> （用户："在上面一端支持拉大、拉小，并且有一个最大高度限制"）：8px 命中区、
+> `cursor: ns-resize`、双击恢复自适应、`role="separator"` + ↑↓ 键盘可达，
+> 上下限 36/336 写在 `lib/composerSize.ts`（与 CSS 的 min/max-height 同值）。
+> 宽度不再沿用 DSH 的 760px 观感，而是与转录正文列**同一令牌** `--pg-transcript-content-w`
+> （920px）+ 同一套横向留白（`24px + --pg-rail-clearance`），开关预览滚动条时两列同步收放。
 
 **Placeholder 文案**（`#12-packages/client/ui-conversation/src/client/locales.ts`）：
 
@@ -2263,6 +2278,13 @@ div.body[data-textpreview-body][data-textpreview-wrap]                          
 ```
 
 `data-path-clipped` 是**测量出来**的：`outer.toggleAttribute('data-path-clipped', inner.offsetWidth > outer.clientWidth)`（`PathLabel.tsx:24-27`）。
+
+> **Piggy：纯二进制不按文本打开（2026-12-10 用户要求）**。`fs_preview_read` 先读字节，
+> 命中 NUL / 控制字符占比 > 10% / 非 UTF-8 时返回 `{binary:true,binaryReason}`（**不返回内容**）；
+> 前端 `FilePreview` 画一块居中占位（"这是二进制文件，不能以文本方式预览" + 原因 + 大小），
+> **不创建 Monaco**、语言条写「二进制」、换行/复制按钮禁用，真正的查看动作交给头部
+> 「打开方式」。以前这里 `read_to_string` 失败后只显示一句"预览失败：读取失败（二进制文件?）"，
+> 用户点一个 `.class` 得到的是报错而不是解释。`test/preview-binary.test.tsx` 锁住。
 
 **代码区（行号）**：`CodeBody` 把 `lineNumbers` 打开（`code/CodeBody.tsx:14-34`）：
 

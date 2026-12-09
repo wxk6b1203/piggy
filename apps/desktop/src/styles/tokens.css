@@ -80,7 +80,11 @@
   --pg-row-h: 30px;
   --pg-statusbar-h: 24px;
   --pg-scrollbar-w: 5px; /* --dsh-scrollbar-width */
-  --pg-composer-max-w: 760px;
+  /* 输入卡与转录正文列**同宽**（`--pg-transcript-content-w`）：用户要求"宽度跟主窗口的
+     输出位置一致"。两边都把最大值定成 920px，横向留白也一致（见 styles.css 的
+     `.pg-transcript` 与 `.pg-composer`），所以窄窗口下同样对齐。 */
+  --pg-composer-max-w: var(--pg-transcript-content-w);
+  --pg-transcript-content-w: 920px;
 }
 
 /* ===================================================================

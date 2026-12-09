@@ -36,6 +36,8 @@ export interface PerfConfigLoaded {
   title_source?: string;
   title_model?: string | null;
   title_thinking?: string | null;
+  /** 新建空白会话首轮结束后自动生成标题（默认开） */
+  auto_title?: boolean;
   transcript_rail?: string;
   transcript_detail?: string;
   bundled_plugins?: string[];
@@ -58,6 +60,8 @@ export interface PerfConfigPatch {
      后端把 null 当"要改"，所以类型上必须允许它，不能只写 `string`。 */
   titleModel?: string | null;
   titleThinking?: string | null;
+  /** 「首轮结束后自动生成标题」开关（新会话的空白对话） */
+  autoTitle?: boolean;
   transcriptRail?: string;
   transcriptDetail?: string;
   bundledPlugins?: string[];
@@ -86,6 +90,7 @@ export async function savePerfConfig(patch: PerfConfigPatch): Promise<void> {
     ['titleSource', patch.titleSource],
     ['titleModel', patch.titleModel],
     ['titleThinking', patch.titleThinking],
+    ['autoTitle', patch.autoTitle],
     ['transcriptRail', patch.transcriptRail],
     ['transcriptDetail', patch.transcriptDetail],
     ['bundledPlugins', patch.bundledPlugins],

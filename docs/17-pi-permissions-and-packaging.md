@@ -460,6 +460,28 @@ CLI 参数  >  环境变量  >  项目 .pi/settings.json  >  全局 ~/.pi/agent/
 现在脚本按真实命名下载、校验（显式 `PI_SHA256` → release 的 `SHA256SUMS` → 警告）、
 并把**整包**解到 `resources/pi/`；`tauri.full.conf.json` 用 `resources/pi/**/*` 收全部子目录。
 
+#### 2.6a 代理（2026-12-10）：读 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`
+
+公司网络里 `github.com` 只能过代理，而脚本原来用裸 `https.get`，于是 full SKU 的构建
+在第一步就 404/超时。现在 `fetch-pi-standalone.mjs` 的三条路：
+
+| 目标 | 代理 | 做法 |
+|---|---|---|
+| 无代理 | — | 直接 https/http |
+| `http://` | `HTTP_PROXY` / `http_proxy` | absolute-form 请求行（HTTP 代理标准形态） |
+| `https://` | `HTTPS_PROXY` / `https_proxy`（回落 `HTTP_PROXY`） | `CONNECT host:443` → 隧道 socket 上 TLS → HTTP/1.1 |
+
+- 大小写都认；代理 URL 可以不带 scheme（`127.0.0.1:7890` 按 `http://` 处理）；
+- `user:pass@` 里的 userinfo 转成 `Proxy-Authorization: Basic …`（percent-encoding 解码）；
+- `NO_PROXY` / `no_proxy`：`*`、`.corp.example` 后缀、`host:port`（端口不匹配则不绕过）；
+- 只支持 **HTTP(S) 代理**（不做 SOCKS：Node 标准库没有握手实现）；给了别的 scheme 会明确报错；
+- `--print-proxy <url>` 只解析并打印（不联网），排"到底有没有走代理"时先用它。
+
+⚠️ 实现上有一条踩过的坑：`CONNECT` 之后**不能**用 `https.request({agent:false,createConnection})`
+—— Node 24 实测会忽略自定义连接按 host 直连（`socket hang up`），而 `https.request` 会对已加密
+的 socket **再做一次 TLS 握手**（`self-signed certificate`）。可行形态是自定义 `http.Agent`
+的 `createConnection` 直接返回那条 TLS socket（本机 CONNECT 代理 + HTTPS 服务实测通过）。
+
 ### 2.7 许可：full SKU 是在**再分发 pi**
 
 捆绑 pi 不是"用了一个依赖"，而是**把别人的作品放进自己的安装包分发**。pi 是 MIT

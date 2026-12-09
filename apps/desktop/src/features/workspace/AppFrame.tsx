@@ -8,6 +8,7 @@ import { cmd } from '@/lib/ipc';
 import { bootGate } from '@/lib/boot';
 import { windowEvents } from '@/lib/windowEvents';
 import { useAppCommands } from '@/lib/appCommands';
+import { installAutoTitleWatcher } from '@/lib/autoTitle';
 import { CommandPalette } from '@/features/palette/CommandPalette';
 import { HelpOverlay } from '@/features/palette/HelpOverlay';
 import { BottomPanel } from './BottomPanel';
@@ -98,8 +99,13 @@ export function AppFrame() {
 
   useEffect(() => {
     void startBoot();
+    /* 自动标题：订阅"某个标签从 streaming → 空闲"（docs/03 §2.16）。
+       必须在**应用级**装一次，而不是每个 Composer 各装一份 —— 用户可能切走标签，
+       而生成标题不该因为"那个会话不是活动标签"就漏掉。 */
+    const offAutoTitle = installAutoTitleWatcher();
     const offClose = windowEvents.on('close-active-tab', () => closeActivePanel());
     return () => {
+      offAutoTitle();
       offClose();
     };
   }, []);

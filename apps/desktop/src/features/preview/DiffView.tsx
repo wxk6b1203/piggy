@@ -14,7 +14,7 @@
 import { useState } from 'react';
 import { useTabMsg, useToolResult } from '@/stores/messages';
 import { diffTotals, editedPathOf, patchOfResult } from '@/lib/diff';
-import { splitPath } from '@/lib/paths';
+import { splitPath, normalizeSeparators } from '@/lib/paths';
 import { Icon } from '@/features/common/Icon';
 import { FileDiff } from './FileDiff';
 
@@ -56,7 +56,9 @@ export function DiffView({
     );
   }
 
-  const path = patch.path ?? editedPathOf(call?.args) ?? title ?? '';
+  /* patch 头里的路径来自工具/模型，可能是混合分隔符；展示与"打开文件"都先用同一份归一
+     （2026-12-10 用户报 Windows 混合分隔符）。 */
+  const path = normalizeSeparators(patch.path ?? editedPathOf(call?.args) ?? title ?? '');
   const { added, removed } = diffTotals(patch.hunks);
   const { dir, name } = splitPath(path);
 

@@ -26,6 +26,7 @@ import { disposeTabListeners } from '@/lib/tabEvents';
 import { forgetRowTab } from '@/lib/rowMemory';
 import { useTabs, createTab, type TabSnapshot } from '@/stores/tabs';
 import { createTabGuarded } from '@/lib/tabCreate';
+import { markAutoTitleCandidate } from '@/lib/autoTitle';
 import { useUi } from '@/stores/ui';
 import { useMessages } from '@/stores/messages';
 import { loadTail } from '@/lib/transcriptPage';
@@ -496,6 +497,9 @@ export async function openSessionTabOptimistic(
   openPendingSessionTab(key, title);
   try {
     const snap = await createTabGuarded(input);
+    /* 新建的空白会话：登记"首轮结束后可自动生成标题"（docs/03 §2.16）。
+       只有**没有会话文件**的那一支算新建；打开历史会话不登记（见 lib/autoTitle.ts）。 */
+    if (!input.sessionPath) markAutoTitleCandidate(snap.tab_id);
     await openSessionTab(snap, title);
     return snap;
   } finally {

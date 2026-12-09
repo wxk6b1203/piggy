@@ -222,7 +222,7 @@
 |---|---|---|
 | **模型**（默认） | 提供商列表（名字 + 状态点 + 编辑/删除）→ 一比一对应的编辑卡片 → 添加流程。卡片内：API 密钥（主字段）+「检测」+ 折叠的「自定义设置」（API 地址 / API 协议 / 模型目录 / 获取可用模型） | `ProvidersSection` + `ProviderEditor` + `ModelRows` + `FetchModelsDialog` |
 | **插件** | pi 的扩展：按加载优先级分组列出四个来源 + pi 内置，逐行启停/升级/删除，安装对话框与任务输出 | `PluginsSection` + `InstallPluginDialog` |
-| **通用设置** | 会话目录、pi 可执行文件、新会话默认权限、并发上限、子代理委派 | `GeneralSection` |
+| **通用设置** | 会话目录、pi 可执行文件、新会话默认权限、并发上限、子代理委派、标题生成（字数/取材/模型/自动生成开关） | `GeneralSection` |
 | **高级** | `models.json` / `settings.json` 的原始 JSON 编辑器（表单覆盖不到的字段的逃生口） | `AdvancedSection` |
 
 「模型」一节对齐 DSH `ui-settings-models`（`ModelsSection` / `ProviderEditor` / `ModelListEditor`），
@@ -347,6 +347,13 @@ pi 的 `isLocalPath` 只看前缀，所以 `@scope/pkg` 这种裸包名会被当
 
 菜单文案随状态变：会话有名字时是「重新生成标题」，没有时是「生成标题」。
 生成中图标转圈并禁用（生成是一次模型调用，不该并发点两次）。
+
+**第四个入口是自动的（2026-12-10 用户要求，默认开）**：新建的**空白会话**在第一轮正常
+完成后的第一次 `streaming → false` 上，由 `lib/autoTitle.ts` 自己发起一次
+`session_title_generate`（成功走同一条 `applySessionName` + `load()` 漏斗，失败只
+`console.warn`、不弹 toast）。判据与跳过条件（历史会话、已改名、失败/中止的回合、已经
+发起过）在 03 §2.16「首轮结束后自动生成」；开关是「通用设置 › 自动生成标题」
+（`auto_title`，默认 true），关掉只关闭自动，上面三个显式入口照旧。
 
 **改名之后三处必须一致**（用户 2026-09-23 报："点击重新生成标题之后，上方的标题也要更新"）。
 同一个名字在界面上有**三个来源不同**的显示点，只改一处就是"左边变了、上面还是旧的"：
@@ -1265,7 +1272,17 @@ DOM 里**、点开出现代码卡片、再点收起）。
 
 ## 7. 输入区（Composer）
 
-- 多行自动增高（上限 12 行）；`Enter` 发送 / `Shift+Enter` 换行 / `Cmd+Enter` 流式中强制 steer（07 §3 冲突策略）；
+- 多行自动增高（自动档按 `rows` 1–6 行；手动拖拽上限 336px，与 CSS `max-height` 同值）；
+  `Enter` 发送 / `Shift+Enter` 换行 / `Cmd+Enter` 流式中强制 steer（07 §3 冲突策略）；
+- **高度可拖拽（2026-12-10 用户要求）**：输入卡**顶边**是一条 8px 的命中区，向上拖变大、
+  向下拖变小，双击恢复"随内容自适应"。上下限 36 / 336px，与 CSS 的 `min-height` /
+  `max-height` 同值（`lib/composerSize.ts` 是唯一的算术出口；拖拽/键盘都走它）。
+  键盘可达：把手 `role="separator"` + `tabIndex=0`，`↑`/`↓` 每次 ±16px。
+  拖出来的高度**不会被后续输入自动改掉**（显式 `height` 内联样式），要回到自适应就双击。
+- **宽度与转录正文列同宽（2026-12-10 用户要求）**：`--pg-composer-max-w` 直接引用
+  `--pg-transcript-content-w`（920px），横向留白也一致（`24px + 预览滚动条让位 44px`）。
+  `SessionWorkspace` 把 `data-rail-side` 挂在 `.pg-workspace` 上，转录与输入卡读同一个
+  `--pg-rail-clearance` —— 开关滚动条时两列**同步**收放，不会出现输入卡宽出一条。
 - 斜杠命令：`/` 触发自动补全（`get_commands` 数据 + 内建 GUI 命令混排，标注来源 extension/prompt/skill/内建）。
   **内建命令表在 Piggy 侧**（`lib/slashCommands.ts`，03 §3.0c）：pi 的 `get_commands` **只返回扩展/prompt/skill**，
   它自己那 24 条内建命令不在协议里，所以 `/compact` 这类必须由界面补上——

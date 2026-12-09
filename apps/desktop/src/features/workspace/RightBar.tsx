@@ -18,7 +18,7 @@
  */
 import { useCallback, useEffect, useState } from 'react';
 import { cmd } from '@/lib/ipc';
-import { baseName } from '@/lib/paths';
+import { baseName, resolveAgainst } from '@/lib/paths';
 import { cacheHitPercentOf, clampPercent, formatPercent, formatTokens } from '@/lib/tokenFormat';
 import { windowEvents } from '@/lib/windowEvents';
 import { Icon } from '@/features/common/Icon';
@@ -373,7 +373,10 @@ function DirEntries({
   return (
     <>
       {entries.map((e) => {
-        const full = `${dir}/${e.name}`;
+        /* ⚠️ 不能写 `\`${dir}/${e.name}\``：`dir` 在 Windows 上是反斜杠（Rust 给的），
+           硬拼一个正斜杠就得到 `C:\proj\src/RightBar.tsx` —— 文件系统认，界面与后续
+           预览路径都是混合分隔符（2026-12-10 用户报）。`resolveAgainst` 负责归一。 */
+        const full = resolveAgainst(dir, e.name);
         const isOpen = expanded.has(full);
         return (
           <div key={full}>

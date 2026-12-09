@@ -28,6 +28,7 @@
  *   PI_STANDALONE_FILE  本地已下载资产（跳过下载，仅校验+安装）——**自定义 pi 走这条**
  *   PI_SHA256           资产 sha256（不设则尝试从 release 的 SHA256SUMS 自动取）
  *   PI_SKIP_SHA256=1    显式跳过校验（仅本地调试；正式发布不要用）
+ *   HTTP_PROXY / HTTPS_PROXY（大小写都认）  走 HTTP(S) 代理下载；`NO_PROXY` 例外清单照常生效
  *
  * 退出码：0 成功；非 0 失败。
  */
@@ -45,9 +46,11 @@ import {
   rmSync,
   statSync,
 } from 'node:fs';
-import { dirname, join, relative } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { get } from 'node:https';
+import { dirname, join, relative, resolve as resolvePath } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { request as httpsRequest } from 'node:https';
+import { request as httpRequest, Agent as HttpAgent } from 'node:http';
+import { connect as tlsConnect } from 'node:tls';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DESKTOP = join(HERE, '..');
@@ -81,49 +84,213 @@ const URL_TEMPLATE =
   process.env.PI_STANDALONE_URL ??
   `https://github.com/${REPO}/releases/download/v{VERSION}/{ASSET}`;
 
-function download(url, dest) {
+/* ---------------- 代理（HTTP(S)_PROXY / NO_PROXY） ----------------
+ *
+ * 2026-12-10 用户："能不能尝试读取 HTTP(s)_PROXY，这样可以透过代理下载"。
+ * GitHub Releases 走的是 **HTTPS**：只把请求行指到代理（absolute-form）不够，
+ * 必须先 `CONNECT` 建隧道。三条路都在 {@link requestOnce} 里：
+ *   ① 无代理：直接 https/http；
+ *   ② HTTP 目标 + 代理：absolute-form；
+ *   ③ HTTPS 目标 + 代理：CONNECT → 在隧道 socket 上 TLS → HTTP/1.1。
+ *
+ * 只认 **HTTP(S) 代理**，不做 SOCKS：后者要一整套握手（且 Node 标准库没有），
+ * 而这条脚本的用途是"在公司网络里把构建用的 pi 拉下来"。
+ * `NO_PROXY` 照常生效（逗号分隔；`*`、`.corp.example` 后缀、`host:port`）。
+ */
+function envValue(env, ...names) {
+  for (const name of names) {
+    const v = env[name];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return null;
+}
+
+/** `NO_PROXY` 命中？`target` 是 `URL`。导出给自检/测试直接调用。 */
+export function shouldBypassProxy(target, env = process.env) {
+  const raw = envValue(env, 'NO_PROXY', 'no_proxy');
+  if (!raw) return false;
+  const host = target.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const port = target.port || (target.protocol === 'https:' ? '443' : '80');
+  for (const item of raw.split(',')) {
+    let entry = item.trim().toLowerCase();
+    if (!entry) continue;
+    if (entry === '*') return true;
+    let entryHost = entry;
+    let entryPort = null;
+    const m = /^(\[[^\]]+\]|[^:]+):(\d+)$/.exec(entry);
+    if (m) {
+      entryHost = m[1];
+      entryPort = m[2];
+    }
+    if (entryPort && entryPort !== port) continue;
+    entryHost = entryHost.replace(/^\[|\]$/g, '').replace(/^\*\./, '.').replace(/^\./, '');
+    if (!entryHost) continue;
+    if (host === entryHost || host.endsWith(`.${entryHost}`)) return true;
+  }
+  return false;
+}
+
+/** 目标 URL 该走哪个代理；不该走/没配就返回 null。导出给自检/测试直接调用。 */
+export function proxyFor(target, env = process.env) {
+  if (shouldBypassProxy(target, env)) return null;
+  /* HTTPS 目标优先 HTTPS_PROXY，其次 HTTP_PROXY（很多公司只配 http_proxy，curl 也这么回落）；
+     HTTP 目标只认 HTTP_PROXY。 */
+  const raw =
+    target.protocol === 'https:'
+      ? envValue(env, 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy')
+      : envValue(env, 'HTTP_PROXY', 'http_proxy');
+  if (!raw) return null;
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`;
+  let proxy;
+  try {
+    proxy = new URL(withScheme);
+  } catch {
+    throw new Error(`代理地址解析失败：${raw}`);
+  }
+  if (proxy.protocol !== 'http:' && proxy.protocol !== 'https:') {
+    throw new Error(`只支持 HTTP(S) 代理（当前 ${proxy.protocol}//，来自 ${raw}）`);
+  }
+  return proxy;
+}
+
+/** 代理 URL 里的 userinfo → `Proxy-Authorization`（没有就 null）。 */
+export function proxyAuthorization(proxy) {
+  if (!proxy || (!proxy.username && !proxy.password)) return null;
+  const user = decodeURIComponent(proxy.username ?? '');
+  const pass = decodeURIComponent(proxy.password ?? '');
+  return `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}`;
+}
+
+/**
+ * 发一个 GET，返回 `{ req, res }`（**不跟随重定向**，由 {@link responseWithRedirects} 处理）。
+ */
+function requestOnce(rawUrl) {
+  const target = new URL(rawUrl);
+  const proxy = proxyFor(target);
+  const auth = proxyAuthorization(proxy);
+  const headers = {
+    'User-Agent': 'piggy-fetch-pi',
+    Accept: '*/*',
+  };
   return new Promise((resolve, reject) => {
-    const follow = (u, redirects) => {
-      if (redirects > 5) return reject(new Error('重定向过多'));
-      get(u, (res) => {
-        if (res.statusCode >= 300 && res.headers.location) {
-          res.resume();
-          return follow(new URL(res.headers.location, u).toString(), redirects + 1);
-        }
-        if (res.statusCode !== 200) {
-          res.resume();
-          return reject(new Error(`HTTP ${res.statusCode}: ${u}`));
-        }
-        const file = createWriteStream(dest);
-        res.pipe(file);
-        file.on('finish', () => file.close(resolve));
-        file.on('error', reject);
-      }).on('error', reject);
-    };
-    follow(url, 0);
+    if (!proxy) {
+      const req = (target.protocol === 'https:' ? httpsRequest : httpRequest)(
+        target,
+        { method: 'GET', headers },
+        (res) => resolve({ req, res }),
+      );
+      req.on('error', reject);
+      req.end();
+      return;
+    }
+    const proxyTransport = proxy.protocol === 'https:' ? httpsRequest : httpRequest;
+    const proxyPort = proxy.port || (proxy.protocol === 'https:' ? 443 : 80);
+    if (target.protocol === 'http:') {
+      const req = proxyTransport(
+        {
+          host: proxy.hostname,
+          port: proxyPort,
+          method: 'GET',
+          path: target.href,
+          headers: { ...headers, Host: target.host, ...(auth ? { 'Proxy-Authorization': auth } : {}) },
+          setHost: false,
+        },
+        (res) => resolve({ req, res }),
+      );
+      req.on('error', reject);
+      req.end();
+      return;
+    }
+    const authority = `${target.hostname}:${target.port || 443}`;
+    const req = proxyTransport({
+      host: proxy.hostname,
+      port: proxyPort,
+      method: 'CONNECT',
+      path: authority,
+      headers: { Host: authority, ...(auth ? { 'Proxy-Authorization': auth } : {}) },
+      setHost: false,
+    });
+    req.once('connect', (res, socket, head) => {
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        reject(new Error(`代理 CONNECT 失败：HTTP ${res.statusCode}（${proxy.host}）`));
+        return;
+      }
+      if (head?.length) socket.unshift(head);
+      const tls = tlsConnect({ socket, servername: target.hostname });
+      tls.once('error', reject);
+      /* 已经建好的 TLS socket：用一个**自定义 http.Agent** 把它交给请求。
+         实测（Node 24）：`agent:false + createConnection` 会**忽略**自定义连接、按
+         host/port 直连（表现为 `socket hang up`）；`https.request` 则会对这条已加密的
+         socket **再做一次 TLS 握手**（`self-signed certificate`）。自定义 Agent 的
+         `createConnection` 是唯一"直接复用这条 socket"的形态（本机代理实测通过）。 */
+      const agent = new HttpAgent({ keepAlive: false });
+      agent.createConnection = () => tls;
+      const inner = httpRequest(
+        {
+          host: target.hostname,
+          port: target.port || 443,
+          path: `${target.pathname}${target.search}`,
+          method: 'GET',
+          headers,
+          agent,
+        },
+        (innerRes) => resolve({ req: inner, res: innerRes }),
+      );
+      inner.on('error', reject);
+      inner.end();
+    });
+    req.on('error', reject);
+    req.end();
   });
 }
 
-function fetchText(url) {
-  return new Promise((resolve) => {
-    const follow = (u, redirects) => {
-      if (redirects > 5) return resolve(null);
-      get(u, (res) => {
-        if (res.statusCode >= 300 && res.headers.location) {
-          res.resume();
-          return follow(new URL(res.headers.location, u).toString(), redirects + 1);
-        }
-        if (res.statusCode !== 200) {
-          res.resume();
-          return resolve(null);
-        }
-        let body = '';
-        res.on('data', (c) => (body += c));
-        res.on('end', () => resolve(body));
-      }).on('error', () => resolve(null));
-    };
-    follow(url, 0);
+/** GET + 跟随重定向（最多 5 跳）。 */
+async function responseWithRedirects(rawUrl, redirects = 0) {
+  if (redirects > 5) throw new Error('重定向过多');
+  const { res } = await requestOnce(rawUrl);
+  const status = res.statusCode ?? 0;
+  if (status >= 300 && status < 400 && res.headers.location) {
+    res.resume();
+    return responseWithRedirects(new URL(res.headers.location, rawUrl).toString(), redirects + 1);
+  }
+  return { res, url: rawUrl };
+}
+
+/** 下载到本地文件（带代理与重定向；导出只给本地自检脚本用）。 */
+export async function download(url, dest) {
+  const { res, url: finalUrl } = await responseWithRedirects(url);
+  if (res.statusCode !== 200) {
+    res.resume();
+    throw new Error(`HTTP ${res.statusCode}: ${finalUrl}`);
+  }
+  await new Promise((resolve, reject) => {
+    const file = createWriteStream(dest);
+    res.pipe(file);
+    file.on('finish', () => file.close(() => resolve()));
+    file.on('error', reject);
+    res.on('error', reject);
   });
+}
+
+/** 拿一段文本（带代理与重定向；3xx 非 200 / 网络错误返回 null）。导出只给本地自检脚本用。 */
+export async function fetchText(url) {
+  try {
+    const { res } = await responseWithRedirects(url);
+    if (res.statusCode !== 200) {
+      res.resume();
+      return null;
+    }
+    return await new Promise((resolve) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => (body += c));
+      res.on('end', () => resolve(body));
+      res.on('error', () => resolve(null));
+    });
+  } catch {
+    return null;
+  }
 }
 
 function sha256File(file) {
@@ -208,6 +375,8 @@ async function main() {
     if (!existsSync(localFile)) throw new Error(`本地资产不存在: ${localFile}`);
     console.log(`[fetch-pi] 使用本地资产 ${localFile}`);
   } else {
+    const proxy = proxyFor(new URL(url));
+    if (proxy) console.log(`[fetch-pi] 经代理 ${proxy.protocol}//${proxy.hostname} 下载`);
     console.log(`[fetch-pi] 下载 ${url}`);
     await download(url, archive);
   }
@@ -259,7 +428,45 @@ async function main() {
   }
 }
 
-main().catch((e) => {
-  console.error('[fetch-pi] 失败:', e.message);
-  process.exit(1);
-});
+/* `--print-proxy <url>`：只解析代理配置并打印（不联网）。
+   给"公司网络里到底走没走代理"这件事故一个一眼能核对的自检入口，也方便本地验证
+   HTTPS_PROXY / HTTP_PROXY / NO_PROXY 的优先级（见 docs/17 §2.4）。 */
+const printProxyAt = process.argv.indexOf('--print-proxy');
+if (printProxyAt >= 0) {
+  const raw = process.argv[printProxyAt + 1];
+  if (!raw) {
+    console.error('[fetch-pi] --print-proxy 需要一个 URL');
+    process.exit(2);
+  }
+  try {
+    const proxy = proxyFor(new URL(raw));
+    console.log(
+      proxy
+        ? JSON.stringify({ proxy: proxy.href, authorization: Boolean(proxyAuthorization(proxy)) })
+        : JSON.stringify(null),
+    );
+  } catch (e) {
+    console.error(`[fetch-pi] ${e.message}`);
+    process.exit(2);
+  }
+  process.exit(0);
+}
+
+/* 只有**直接执行**这个脚本才进 main：`--print-proxy` 与将来可能的单测 import 都不该
+   触发"下载 + 改 resources/pi"的副作用。 */
+const invokedDirectly = (() => {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return pathToFileURL(resolvePath(entry)).href === import.meta.url;
+  } catch {
+    return false;
+  }
+})();
+
+if (invokedDirectly) {
+  main().catch((e) => {
+    console.error('[fetch-pi] 失败:', e.message);
+    process.exit(1);
+  });
+}

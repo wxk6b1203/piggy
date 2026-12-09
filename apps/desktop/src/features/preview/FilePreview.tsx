@@ -22,6 +22,28 @@ interface PreviewData {
   size: number;
   lines: number;
   content: string;
+  /**
+   * 纯二进制（NUL / 控制字符 / 非 UTF-8）：**不按文本打开**（2026-12-10 用户要求）。
+   * `content` 此时是空串，界面画占位而不是把它塞进 Monaco。
+   */
+  binary?: boolean;
+  /** 二进制的判定原因：`nul` / `control` / `non-utf8`（给用户一句实话） */
+  binaryReason?: string;
+  mtimeMs?: number;
+}
+
+/** 二进制原因 → 人话（不认识的取值不多编一句）。 */
+function binaryReasonText(reason: string | undefined): string {
+  switch (reason) {
+    case 'nul':
+      return '文件头里有 NUL 字节（可执行文件 / 压缩包 / 图片等的典型特征）';
+    case 'control':
+      return '控制字符占比过高';
+    case 'non-utf8':
+      return '不是 UTF-8 文本（可能是其他编码或二进制）';
+    default:
+      return '不是文本文件';
+  }
 }
 
 /**
@@ -73,7 +95,8 @@ export function FilePreview({
   // 语言**只有这一处判定**（`monaco-langs.ts` 的表 + 逐门懒加载）。
   // 这里原来还有一张 16 项的本地表：`.rs`/`.java`/`.toml`/`Dockerfile`/`.rb`… 全都不在表里，
   // 于是"语言条写着 plaintext、正文一行都不上色"——正是 docs/15 规矩 25 那类静默降级。
-  const lang = langForPath(data?.path ?? path);
+  // 二进制文件没有语言可标：写"二进制"，别谎称能当 plaintext 高亮。
+  const lang = data?.binary ? '二进制' : langForPath(data?.path ?? path);
 
   if (path === '__missing__') {
     return <div className="pg-missing">会话文件不存在或已删除（可关闭此标签）</div>;
@@ -96,6 +119,7 @@ export function FilePreview({
           className="pg-preview-tool"
           aria-pressed={wrap}
           title={wrap ? '关闭自动换行' : '开启自动换行'}
+          disabled={data?.binary === true}
           onClick={() => setWrap((w) => !w)}
         >
           <Icon name="word-wrap" size={15} />
@@ -110,7 +134,7 @@ export function FilePreview({
         <button
           className="pg-preview-tool"
           title="复制全文"
-          disabled={!data}
+          disabled={!data || data.binary === true}
           onClick={() => {
             if (!data) return;
             void copyText(data.content).then((ok) => {
@@ -130,6 +154,18 @@ export function FilePreview({
           <div className="pg-missing">预览失败：{error}</div>
         ) : !data ? (
           <div className="pg-missing">加载中…</div>
+        ) : data.binary ? (
+          /* 纯二进制：**不创建 Monaco**，也不把字节当文本渲染（那只会得到乱码）。
+             占位里说清"是什么、多大、为什么"，并指向右上角的「打开方式」——
+             用户真正需要的动作（交给系统应用）就在那儿。 */
+          <div className="pg-preview-binary" data-preview-binary>
+            <Icon name="file-binary" size={30} />
+            <div className="pg-preview-binary-title">这是二进制文件，不能以文本方式预览</div>
+            <div className="pg-preview-binary-note">{binaryReasonText(data.binaryReason)}</div>
+            <div className="pg-preview-binary-meta">
+              {(data.size / 1024).toFixed(1)} KB · 需要查看内容请用右上角的「打开方式」
+            </div>
+          </div>
         ) : (
           <>
             <MonacoHost value={data.content} language={lang} readOnly visible={visible} />
