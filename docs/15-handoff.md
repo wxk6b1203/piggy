@@ -1840,13 +1840,15 @@ pnpm tauri dev                                  # 真机开发（会自己起 Vi
      快照**（不只是空快照）：放回尾巴的那一帧会被误判成外来行。
      判据：**一条消息只能有一个"归属"；"移动"在协议层不存在时，就用清空+重放模拟，别用复制。**
 
-167. **虚拟化行的 `transform` / `content-visibility` 会让它的子元素 `position:sticky` 失效。**（2026-12-10 用户要求"展开思考时标题贴顶"）
-     `.pg-vrow` 既靠 `transform: translateY(start)` 定位、又开着 `content-visibility:auto`；
-     Chrome 里两者同时存在时 sticky 头**完全不跟滚动**，只停在初始位置。
-     修法只对"展开了思考的那一行"生效：`transform:none` + `top:var(--pg-row-start)`
-     （虚拟化起点另写一份 CSS 变量）+ `content-visibility:visible`，同时背景必须不透明。
-     实测 sticky 落在滚动容器的 padding 内沿（12px），与 DSH 的 `top:0` 观感一致。
-     判据：**在虚拟化/绝对定位行里看到 sticky 不生效，先查祖先的 transform 与 containment，别怀疑 CSS 选择器。**
+167. **虚拟化行的 `transform` 会让子元素 `position:sticky` 失效；`content-visibility` 还会放大长行的滚动跳变。**（2026-12-10 用户要求"展开思考时标题贴顶"）
+     `.pg-vrow` 原来靠 `transform: translateY(start)` 定位；Chrome 里带 transform 的祖先
+     会让 sticky 头**完全不跟滚动**，只停在初始位置。修法是把虚拟化行改成绝对定位的
+     `top: start`（行数只有一屏多，布局成本可控），并让滚动容器顶部不留 padding
+     （留白挪到内容层），否则滚动正文会从 padding 缝里露到 sticky 头上方。
+     另外：展开的长思考行要关掉 `content-visibility`——几千像素的行被浏览器按旧尺寸
+     跳过/恢复时会产生位置跳变。背景必须不透明。
+     判据：**在虚拟化/绝对定位行里看到 sticky 不生效，先查祖先的 transform 与 containment；
+     看到"滚动时整段跳"，先查 content-visibility 的 intrinsic size。**
 
 ## 4. 未完成 / 待决策
 

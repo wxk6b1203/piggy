@@ -601,11 +601,11 @@ DOM（`MessageItem.tsx:184-228`）：`div.userRow > div.userStack > [div.attachm
 ```
 
 > **Piggy 落地（2026-12-10 用户要求）**：上面这条 `position: sticky` 照抄了，但
-> `.pg-vrow` 的 `transform + content-visibility:auto` 会让 sticky **完全不跟滚动**
-> （Chrome 实测：头一直停在初始位置）。展开思考时把该行改成 `transform:none` +
-> `top: var(--pg-row-start)`（Transcript 把虚拟化起点也写成 CSS 变量）并打开
-> `content-visibility`，三处一起才粘住；`background: var(--pg-bg-app)` 必须不透明。
-> 折叠/展开只影响这一行，虚拟化位置不变。
+> `.pg-vrow` 原来用 `transform: translateY(start)` 定位，带 transform 的祖先会让 sticky
+> **完全不跟滚动**（Chrome 实测）。现在虚拟化行改用 `top: start`（绝对定位，行数只有
+> 一屏多，成本可控），滚动容器顶部不再留 padding（留白挪到内容层），sticky 才能真正贴到 0；
+> 展开的那一行再关掉 `content-visibility`，避免几千像素的长行被跳过/恢复时产生位置跳变。
+> `background: var(--pg-bg-app)` 必须不透明，否则正文会从标题后面透出来。
 
 **Markdown 阶梯**（`#12-packages/client/ui-primitives/src/markdown/MarkdownText.module.css`）：
 

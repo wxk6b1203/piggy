@@ -179,18 +179,25 @@ describe('输入卡自动增高', () => {
     expect(el.style.height).toBe(`${COMPOSER_INPUT_MIN_H}px`);
   });
 
-  it('手动拖出来的高度优先，内容再长也不自动改', async () => {
+  it('手动高度是下限：内容超过它时自动高度优先，内容变短后回到手动高度', async () => {
     const el = input();
-    const scrollHeight = Object.getOwnPropertyDescriptor(el, 'scrollHeight');
-    Object.defineProperty(el, 'scrollHeight', { configurable: true, value: 300 });
+    let scroll = 50;
+    Object.defineProperty(el, 'scrollHeight', { configurable: true, get: () => scroll });
 
     await pointer('pointerdown', 300);
     await pointer('pointermove', 200);
     expect(el.style.height).toBe('136px');
-    await type('很长很长');
-    expect(el.style.height, '手动尺寸被自动增高覆盖了').toBe('136px');
+    await type('手动高度内的内容');
+    expect(el.style.height, '内容没超过手动高度时不该变').toBe('136px');
 
-    // 还原伪装，避免影响后续用例（这个元素只在当前用例里）
-    if (scrollHeight) Object.defineProperty(el, 'scrollHeight', scrollHeight);
+    scroll = 300;
+    await type('很长很长\n'.repeat(20));
+    expect(el.style.height, '内容超过手动高度时应当按自动高度长到 8 行').toBe(
+      `${COMPOSER_INPUT_AUTO_MAX_H}px`,
+    );
+
+    scroll = 80;
+    await type('短内容');
+    expect(el.style.height, '内容缩回去后应当回到手动高度').toBe('136px');
   });
 });

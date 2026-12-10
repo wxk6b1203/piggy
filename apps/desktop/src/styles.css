@@ -60,12 +60,16 @@ body {
 .pg-transcript-wrap[data-rail-side='off'] { --pg-rail-clearance: 0px; }
 .pg-transcript {
   flex: 1; min-height: 0; overflow-y: auto;
-  padding: var(--pg-sp-5) calc(var(--pg-sp-6) + var(--pg-rail-clearance)) var(--pg-sp-5);
+  /* 顶边不留 padding：sticky 头（展开思考）要能贴到滚动容器的 0 位，否则滚动中的
+     正文会从 padding 那 12px 里露出来（2026-12-10 用户红框）。顶部留白挪到内容层。 */
+  padding: 0 calc(var(--pg-sp-6) + var(--pg-rail-clearance)) var(--pg-sp-5);
 }
+/* 内容层自己的顶部留白：与原来的 `.pg-transcript` padding-top 同值。 */
+.pg-transcript-content { padding-top: var(--pg-sp-5); }
 /* 分页（docs/03 §2.19）：「加载更早」贴在内容流顶端（DSH `.older` 同位置/同尺寸），
    只有往上滚才看得到；加载中变成「载入历史…」并禁用。
    r14 与底色/字色照 docs/12 §3.11 抄的 DSH 数值（`ChatView.module.css` 的 `.older button`）。 */
-.pg-transcript-older { display: flex; justify-content: center; margin-bottom: var(--pg-sp-3); }
+.pg-transcript-older { display: flex; justify-content: center; margin-top: var(--pg-sp-5); margin-bottom: var(--pg-sp-3); }
 .pg-transcript-older button {
   padding: 4px 12px; border: none; border-radius: 14px;
   background: var(--pg-hover-solid); color: var(--pg-fg-secondary);
@@ -73,7 +77,7 @@ body {
 }
 .pg-transcript-older button:hover:not(:disabled) { background: var(--pg-active); }
 .pg-transcript-older button:disabled { cursor: default; opacity: 0.7; }
-.pg-transcript-hint { color: var(--pg-fg-dim); font-size: var(--pg-fs-13); padding: var(--pg-sp-2) 0; }
+.pg-transcript-hint { color: var(--pg-fg-dim); font-size: var(--pg-fs-13); padding: var(--pg-sp-5) 0 var(--pg-sp-2); }
 /* 运行中指示（DSH `RunningStatus` + `ChatView.module.css` 的 `.running` 一族，docs/04 §2.1.8）。
    挂在转录**内容流的最末尾**（跟着内容滚，不是浮在输入框上）：
      0.5px 分隔线（最后一行是用户气泡时不画）+ 鲸尾图标 + 一句带实时用时的扫光文字。
@@ -708,17 +712,11 @@ body {
    也能直接点到。约束范围是这个 `.pg-thinkrow` 自身：正文结束、后面的回答开始时，
    标题会跟着这一行离开，不会一直盖在回答上面。
    背景必须铺不透明色：否则下面的思考文字会从标题行后面透出来。
-   ⚠️ 虚拟化行 `.pg-vrow` 的 `transform + content-visibility:auto` 会让浏览器把
-   sticky 当成"相对这个被包含的行"而不是窗口（实测：sticky 完全不跟）——展开思考时
-   把这一行的 `transform` 换成等价的 `top`（`--pg-row-start` 由 Transcript 提供）
-   并把 `content-visibility` 打开，三处一起才生效。
-   （`:has()` 在 Tauri 的 WebView2 / 现代 Safari 都可用；不用 React 状态是因为
-   "思考展开"记在 ThinkingRow 内部，父行不需要为它重渲染。） */
-.pg-vrow:has(.pg-thinkrow[data-open]) {
-  content-visibility: visible;
-  transform: none !important;
-  top: var(--pg-row-start, 0px) !important;
-}
+   ⚠️ 虚拟化行 `.pg-vrow` 的定位用的是 `top` 而不是 `transform`（见 Transcript.tsx）：
+   带 transform 的祖先会让子元素的 sticky 完全不跟滚动（Chrome 实测）。
+   展开思考的那一行再关掉 `content-visibility`：它可能有几千像素高，让浏览器按
+   旧尺寸跳过/恢复会在滚动进入时产生位置跳变；只在这一行展开期间付这份成本。 */
+.pg-vrow:has(.pg-thinkrow[data-open]) { content-visibility: visible; }
 .pg-thinkrow[data-open] .pg-thinkrow-head {
   position: sticky; top: 0; z-index: 3;
   background: var(--pg-bg-app);

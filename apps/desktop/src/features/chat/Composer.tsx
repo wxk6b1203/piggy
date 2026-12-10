@@ -271,13 +271,15 @@ export function SessionWorkspaceComposer({ tabId }: { tabId: string }) {
      以前只用 `rows={换行数}` 撑高度：**一个长段落即使折成 3 行，换行数仍是 1**，
      于是两行左右就开始出滚动条。现在按 `scrollHeight` 量真实内容高度，最少 1 行、
      最多 8 行（`COMPOSER_INPUT_AUTO_MAX_H`），超过才滚动。
-     手动拖出来的高度（`inputHeight !== null`）优先：那是用户明确要的尺寸，
-     内容再长也不自动改；双击把手回到自动档。 */
+     手动拖出来的高度是**下限**（用户明确要的尺寸），但内容超过它时仍按自动高度往上长
+     （2026-12-10 用户："如果输入后行高会超过手动拖拽，以自动高度优先"），
+     最多到 8 行；双击把手回到纯自动档。 */
   useLayoutEffect(() => {
     const el = areaRef.current;
-    if (!el || inputHeight !== null) return;
+    if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${autoComposerInputHeight(el.scrollHeight)}px`;
+    const auto = autoComposerInputHeight(el.scrollHeight);
+    el.style.height = `${inputHeight === null ? auto : Math.max(inputHeight, auto)}px`;
   }, [text, inputHeight]);
 
   /* 面板被拖宽/拖窄时换行数会变，高度要跟着重算。只认**宽度变化**：
@@ -289,9 +291,9 @@ export function SessionWorkspaceComposer({ tabId }: { tabId: string }) {
     const ro = new ResizeObserver(() => {
       if (el.clientWidth === width) return;
       width = el.clientWidth;
-      if (inputHeight !== null) return;
       el.style.height = 'auto';
-      el.style.height = `${autoComposerInputHeight(el.scrollHeight)}px`;
+      const auto = autoComposerInputHeight(el.scrollHeight);
+      el.style.height = `${inputHeight === null ? auto : Math.max(inputHeight, auto)}px`;
     });
     ro.observe(el);
     return () => ro.disconnect();
