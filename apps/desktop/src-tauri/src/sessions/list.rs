@@ -1,19 +1,28 @@
 //! 会话文件扫描（docs/02 §6.1、03 §2.8）：零 pi 进程成本读取侧栏数据。
 //!
-//! 解析策略（M0 契约：懒落盘 + 文件可能很大）：
-//! - 头部 64KB：SessionHeader（id/cwd/timestamp）+ 首条用户消息（未命名会话的展示文案）；
-//! - 尾部 16KB：`session_info` 条目（set_session_name 追加在尾部，最新名字优先）。
+//! ## 名字为什么要扫**全文件**
+//!
+//! `set_session_name` 追加一条 `session_info`，但**后面还会继续追加对话条目**。
+//! 2026-12-10 用户报的"重启后侧边栏还是旧标题、上面却是新标题"就是这条：
+//! 一个 390KB 的会话，最新 `session_info` 在离文件尾 167KB 的位置 ——
+//! 老的"头部 64KB + 尾部 16KB"两段窗口都看不到它，于是侧栏读回头部的占位名
+//! `新会话`，而 `tab_create` 的 `get_state.sessionName`（pi 读全量条目）是新的。
+//!
+//! 现在改为**顺序扫全文件**，只解析带 `"type":"session_info"` 的行（最后一条胜出），
+//! 其余行只看 marker、不解析 JSON（会话里可能有大段工具输出/图片，避免白付解析成本）。
+//! 全量扫一次是有代价的，所以 `scan_dir` 用 `(文件长度, mtime)` 做进程内缓存：
+//! 没变过的文件直接复用上次的 `SessionMeta`，聊天时只有正在写的那个文件会被重扫。
 
 use crate::config::pi_files;
 use notify::{Event, RecursiveMode, Watcher};
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc as std_mpsc;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-
-const HEAD_BYTES: u64 = 64 * 1024;
-const TAIL_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionMeta {
@@ -42,12 +51,58 @@ pub fn scan_sessions() -> Vec<SessionMeta> {
     scan_dir(&pi_files::sessions_root())
 }
 
+/// 解析结果缓存：会话文件是 append-only，`(长度, mtime)` 没变就直接复用。
+///
+/// 为什么值得加：改成全文件扫描后，如果每次 `sessions:changed` 都把全部会话重扫一遍，
+/// 一场对话期间会反复读几十 MB。缓存后只有**正在写的那个文件**会重新解析。
+/// 进程内缓存，不落盘：启动首扫仍是全量，20MB 量级约几十毫秒（本机实测）。
+struct CacheEntry {
+    len: u64,
+    mtime_ms: u64,
+    meta: SessionMeta,
+}
+
+fn meta_cache() -> &'static Mutex<HashMap<PathBuf, CacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mtime_ms(md: &std::fs::Metadata) -> u64 {
+    md.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// 收集一个 `.jsonl` 会话文件（非 jsonl / 解析失败静默跳过）。
 fn push_session(out: &mut Vec<SessionMeta>, path: &Path) {
     if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
         return;
     }
+    let Ok(md) = std::fs::metadata(path) else {
+        return;
+    };
+    let mtime = mtime_ms(&md);
+    let key = path.to_path_buf();
+    {
+        let cache = meta_cache().lock().expect("session meta cache poisoned");
+        if let Some(entry) = cache.get(&key) {
+            if entry.len == md.len() && entry.mtime_ms == mtime {
+                out.push(entry.meta.clone());
+                return;
+            }
+        }
+    }
     if let Some(meta) = parse_session_file(path) {
+        meta_cache().lock().expect("session meta cache poisoned").insert(
+            key,
+            CacheEntry {
+                len: md.len(),
+                mtime_ms: mtime,
+                meta: meta.clone(),
+            },
+        );
         out.push(meta);
     }
 }
@@ -82,78 +137,74 @@ pub fn scan_dir(root: &Path) -> Vec<SessionMeta> {
     out
 }
 
+/// 行内 marker。只解析带 marker 的行 —— 会话里最大的行往往是工具输出/图片，
+/// 它们与这三个字段无关，不该为读一个名字把整份 JSON 都解析一遍。
+const MARK_SESSION: &[u8] = br#""type":"session""#;
+const MARK_SESSION_INFO: &[u8] = br#""type":"session_info""#;
+const MARK_USER: &[u8] = br#""role":"user""#;
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
 pub fn parse_session_file(path: &Path) -> Option<SessionMeta> {
     let md = std::fs::metadata(path).ok()?;
-    // 头部 SessionHeader 的创建时间戳（解析失败为 None）
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+
     let mut header_ts: Option<u64> = None;
-    let mut file = std::fs::File::open(path).ok()?;
-    use std::io::{Seek, SeekFrom};
-
-    // 头部
-    let head_len = HEAD_BYTES.min(md.len());
-    let mut head = vec![0u8; head_len as usize];
-    std::io::Read::read_exact(&mut file, &mut head).ok()?;
-
     let mut header_id = None;
     let mut header_cwd = None;
     let mut first_user = None;
-    // 头部（全段扫描）：session header（id/cwd）、首条用户消息、session_info 命名。
-    // session_info 必须在头部也解析：改名写入的是小文件（<64KB）时，名字只存在于"头部"窗口。
+    /* 最后一条 `session_info.name` 胜出。**必须扫到文件尾**：改名之后还会继续追加
+    对话条目，最新名字可能落在文件中间（2026-12-10 侧栏旧标题的根因）。 */
     let mut name = None;
-    for line in head.split(|&b| b == b'\n') {
+
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line).ok()?;
+        if n == 0 {
+            break;
+        }
+        while matches!(line.last(), Some(b'\n' | b'\r')) {
+            line.pop();
+        }
         if line.is_empty() {
             continue;
         }
-        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+        let want_header = header_id.is_none() && contains_bytes(&line, MARK_SESSION);
+        let want_user = first_user.is_none() && contains_bytes(&line, MARK_USER);
+        let want_info = contains_bytes(&line, MARK_SESSION_INFO);
+        if !(want_header || want_user || want_info) {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
-        match v["type"].as_str() {
-            Some("session") => {
-                header_id = v["id"].as_str().map(String::from);
-                header_cwd = v["cwd"].as_str().map(String::from);
-                // 创建时间就写在头部，此前读出来却被丢掉了
-                header_ts = v["timestamp"].as_str().and_then(parse_iso8601_ms);
-            }
-            Some("message") if v["message"]["role"] == "user" && first_user.is_none() => {
-                first_user = extract_text(&v["message"]["content"]);
-            }
-            Some("session_info") => {
-                if let Some(n) = v["name"].as_str() {
-                    name = Some(n.to_string());
-                }
-            }
-            _ => {}
+        if want_header && v["type"] == "session" {
+            header_id = v["id"].as_str().map(String::from);
+            header_cwd = v["cwd"].as_str().map(String::from);
+            // 创建时间就写在头部，此前读出来却被丢掉了
+            header_ts = v["timestamp"].as_str().and_then(parse_iso8601_ms);
         }
-    }
-
-    // 尾部（session_info 最新名字）——仅当文件超过头部窗口时，尾部条目更新、覆盖头部结果
-    if md.len() > HEAD_BYTES {
-        let tail_len = TAIL_BYTES.min(md.len() - HEAD_BYTES);
-        file.seek(SeekFrom::End(-(tail_len as i64))).ok()?;
-        let mut tail = vec![0u8; tail_len as usize];
-        std::io::Read::read(&mut file, &mut tail).ok()?;
-        // 尾部首行可能是半行，跳到第一个换行后
-        for line in tail.split(|&b| b == b'\n').skip(1) {
-            let Ok(v) = serde_json::from_slice::<Value>(line) else {
-                continue;
-            };
-            if v["type"] == "session_info" {
-                if let Some(n) = v["name"].as_str() {
-                    name = Some(n.to_string());
-                }
+        if want_info && v["type"] == "session_info" {
+            if let Some(n) = v["name"].as_str() {
+                name = Some(n.to_string());
             }
+        }
+        if want_user && v["type"] == "message" && v["message"]["role"] == "user" && first_user.is_none() {
+            first_user = extract_text(&v["message"]["content"]);
         }
     }
 
     let Some(header_id) = header_id else {
         return None; // 无 SessionHeader：空文件/损坏文件
     };
-    let mtime = md
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let mtime = mtime_ms(&md);
 
     let cwd_missing = header_cwd.as_ref().map(|c| !Path::new(c).exists()).unwrap_or(true);
     let file_name = path.file_name()?.to_string_lossy().into_owned();
@@ -435,6 +486,55 @@ mod tests {
         let m = parse_session_file(&p).expect("meta");
         assert_eq!(m.name.as_deref(), Some("我的重命名会话"));
         std::fs::remove_file(&p).ok();
+    }
+
+    /// 回归（2026-12-10 用户真机）：最新 `session_info` 不在头 64KB、也不在尾 16KB，
+    /// 而是**被后续对话条目挤到文件中间**。老的两段窗口只读回头部的 `新会话`，
+    /// 于是重启后侧栏旧标题、上面（pi 的 get_state）新标题。
+    #[test]
+    fn session_info_buried_in_the_middle_still_wins() {
+        let header =
+            r#"{"type":"session","version":3,"id":"sid-mid","timestamp":"2026-12-09T08:52:27.824Z","cwd":"/tmp/mid"}"#;
+        let old = r#"{"type":"session_info","id":"i-old","parentId":null,"name":"新会话"}"#;
+        let new = r#"{"type":"session_info","id":"i-new","parentId":"old","name":"修复planDeletedNodes节点"}"#;
+        // 新名字之前垫 ~100KB（超出旧头部窗口），之后垫 ~200KB（超出旧尾部窗口）
+        let before = format!("{{\"type\":\"message\",\"pad\":\"{}\"}}\n", "a".repeat(100_000));
+        let after = format!("{{\"type\":\"message\",\"pad\":\"{}\"}}\n", "b".repeat(200_000));
+        let p = write_tmp_session(&format!("{header}\n{old}\n{before}{new}\n{after}"));
+        let m = parse_session_file(&p).expect("meta");
+        assert_eq!(
+            m.name.as_deref(),
+            Some("修复planDeletedNodes节点"),
+            "被后续条目挤到文件中间的 session_info 没被读到"
+        );
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// 缓存不能把新名字盖住：文件追加后长度变了，下一次 `scan_dir` 必须重新解析。
+    #[test]
+    fn scan_dir_sees_a_rename_appended_after_a_cached_scan() {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("piggy-list-cache-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("2026-12-09T08-52-27-824Z_cache.jsonl");
+        let header =
+            r#"{"type":"session","version":3,"id":"sid-c","timestamp":"2026-12-09T08:52:27.824Z","cwd":"/tmp/c"}"#;
+        let old = r#"{"type":"session_info","id":"i-old","parentId":null,"name":"新会话"}"#;
+        std::fs::write(&p, format!("{header}\n{old}\n")).unwrap();
+        assert_eq!(scan_dir(&dir)[0].name.as_deref(), Some("新会话"));
+
+        let new = r#"{"type":"session_info","id":"i-new","parentId":"old","name":"新标题"}"#;
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        writeln!(f, "{new}").unwrap();
+        f.flush().unwrap();
+        assert_eq!(
+            scan_dir(&dir)[0].name.as_deref(),
+            Some("新标题"),
+            "文件追加后缓存没有失效"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -235,7 +235,11 @@ mock 没有"的偏差（AGENTS.md 规矩 4 的同一类）。
 
 ### 6.2 列表扫描（零进程成本）
 
-`sessions/list.rs` 直接扫描目录：读每个文件**首行** SessionHeader（含 name/时间戳）+ stat（size/mtime）→ 会话侧栏数据。不 spawn 任何 pi 进程。带 debounce 的 fs watcher（notify crate）保持列表新鲜（pi CLI 在终端产生的会话也实时出现）。
+`sessions/list.rs` 直接扫描目录：顺序读每个文件——SessionHeader（id/cwd/创建时间）、首条用户消息、
+以及**全文件最后一条** `session_info` 的名字（`set_session_name` 之后还会继续追加对话条目，
+最新名字可能被挤到文件中间；2026-12-10 修）——再 stat（size/mtime）→ 会话侧栏数据。
+不 spawn 任何 pi 进程。解析结果按 `(文件长度, mtime)` 做进程内缓存，聊天的写入不会触发全量重扫。
+带 debounce 的 fs watcher（notify crate）保持列表新鲜（pi CLI 在终端产生的会话也实时出现）。
 
 **pi 的内建斜杠命令不在 RPC 协议里【2026-09-23 核实】**：`get_commands` 只返回
 扩展命令（`extensionRunner.getRegisteredCommands()`）、prompt 模板与 skills
