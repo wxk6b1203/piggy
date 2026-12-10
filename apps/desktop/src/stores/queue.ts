@@ -79,6 +79,14 @@ export interface TakeErr {
   error: string;
 }
 
+/** 「插话」结果：`delivered` = 这一条在清空队列前已经被 pi 吃进回合了，别再发一遍。 */
+export interface SteerOk {
+  ok: true;
+  delivered: boolean;
+}
+
+export type SteerResult = SteerOk | TakeErr;
+
 /**
  * 队列影子。`rows` 是 pi 队列的镜像；`paused` 是从 `pausedFrom` 开始被取回、暂存在本地的尾巴。
  *
@@ -171,6 +179,16 @@ interface QueueState {
     row: { text: string; images: PendingImage[]; behavior?: DeliveryBehavior },
   ) => Promise<{ queued: boolean }>;
   take: (tabId: string, id: string) => Promise<TakeOk | TakeErr>;
+  /**
+   * 把排队中的某一条**改投**到 steering 队列（队列行上的「插话发送」）。
+   *
+   * 为什么不能直接 `enqueue(..., 'steer')`：pi 的队列没有"删掉第 N 条"，直接再发一条
+   * 只会得到**同一句话两份**（原 followUp 还在，下一次对账又把新的 steer 造出来）——
+   * 2026-12-10 用户报的"插话发送后会变成 2 条"就是它。
+   * 唯一可行的路径是 `clear_queue` → 把这一条摘出来 → 尾巴按原序放回 → 这一条按
+   * steer 发一次。整段是事务（`taking`），期间不接受 `queue_update`，见 `reconcile`。
+   */
+  steer: (tabId: string, id: string) => Promise<SteerResult>;
   putBack: (tabId: string) => Promise<TakeOk | TakeErr>;
   dropPaused: (tabId: string, id: string) => void;
   clearAll: (tabId: string) => Promise<void>;
@@ -305,6 +323,10 @@ export const useQueue = create<QueueState>((set, get) => {
          让空快照把它们抹掉，取回就变成了"后半段凭空消失 + 已消费的行被当成外来行重造"。
          事务结束时 `take` 自己会用 `clear_queue` 的返回值把影子重建到位。 */
       patch(tabId, (cur) => {
+        /* 取回/放回/插话事务进行中一律不认快照：中间态的空队列、单条尾巴都不是
+           "权威现状"（`take` 已经把该保留的批存在 `paused` 里，`putBack` 会自己认回去）。
+           以前只靠"空快照不删行"这一条兜底，非空快照仍会把正在放回的尾巴当成外来行。 */
+        if (cur.taking) return {};
         const consumed = [...new Set([...cur.consumed, ...delivered])];
         /* 落定之后的那一次对账**不删行**：pi 在回合结束时根本不推 `queue_update`，
            所以此刻手上这条快照可能还是回合结束前的旧状态（常见的空快照）。
@@ -471,6 +493,64 @@ export const useQueue = create<QueueState>((set, get) => {
         return { ok: true, paused: paused.length, foreign: foreignRows.length, delivered };
       } catch (e) {
         patch(tabId, () => ({ taking: false }));
+        return { ok: false, error: String(e) };
+      }
+    },
+
+    steer: async (tabId, id) => {
+      const cur = read(tabId);
+      const queued = cur.rows.find((r) => r.id === id);
+      const pausedRow = cur.paused.find((r) => r.id === id);
+      const row = queued ?? pausedRow;
+      if (!row) return { ok: false, error: '这一条已经不在队列里了' };
+      if (row.ownership === 'foreign') return { ok: false, error: '插件注入的消息不能插话' };
+
+      /* 已经取回暂存的行：它不在 pi 队列里，直接从暂存区发成 steer 即可。
+         前提是暂存区没有别的行（有的话 pi 那边还要按原序放回，不能混着发）。 */
+      if (pausedRow) {
+        if (cur.paused.length > 1) {
+          return { ok: false, error: '还有别的已取回消息，先「继续发送」再对这条插话' };
+        }
+        patch(tabId, (c) => ({ paused: c.paused.filter((p) => p.id !== id), taking: true }));
+        try {
+          await get().enqueue(tabId, { text: row.text, images: row.images, behavior: 'steer' });
+          return { ok: true, delivered: false };
+        } catch (e) {
+          patch(tabId, (c) => ({ paused: [row, ...c.paused] }));
+          return { ok: false, error: String(e) };
+        } finally {
+          patch(tabId, () => ({ taking: false }));
+        }
+      }
+
+      /* 还在 pi 队列里：`take` 会把这一条和尾巴一起取回（clear_queue 是唯一读口）。
+         有别的暂停行时不做，避免把两批暂存混在一起。 */
+      if (cur.paused.length > 0) {
+        return { ok: false, error: '还有已取回的消息，先「继续发送」再对这条插话' };
+      }
+      const taken = await get().take(tabId, id);
+      if (!taken.ok) return taken;
+      const after = read(tabId);
+      const selected = after.paused.find((p) => p.id === id);
+      if (!selected) {
+        /* 清空之前就被 pi 吃进回合了：把连带取回的尾巴放回去，别再发一遍。 */
+        if (after.paused.length > 0) await get().putBack(tabId);
+        return { ok: true, delivered: true };
+      }
+      // 摘掉要插话的这一条，尾巴按原序放回 pi；最后再把这一条按 steer 发出去。
+      patch(tabId, (c) => ({ paused: c.paused.filter((p) => p.id !== id) }));
+      const back = await get().putBack(tabId);
+      if (!back.ok) {
+        // 放回失败：这一条已经不在 pi 队列里，别让它凭空消失。
+        patch(tabId, (c) => ({ paused: [selected, ...c.paused] }));
+        return { ok: false, error: back.error };
+      }
+      try {
+        await get().enqueue(tabId, { text: selected.text, images: selected.images, behavior: 'steer' });
+        return { ok: true, delivered: false };
+      } catch (e) {
+        // steer 没发出去 → 放回暂存区，用户还能再试。
+        patch(tabId, (c) => ({ paused: [selected, ...c.paused] }));
         return { ok: false, error: String(e) };
       }
     },

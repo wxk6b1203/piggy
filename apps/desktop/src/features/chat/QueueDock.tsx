@@ -140,10 +140,12 @@ export function QueueDock({ tabId, running }: { tabId: string; running: boolean 
 
   const onSteer = async (row: QueueRow) => {
     try {
-      /* 「插话」= 让它立刻进当前回合：改用 steering 队列下发同一条内容。
-         只管发 —— pi 的 `queue_update` 会告诉我们这一条已经不在 followUp 队列里了
-         （下一帧就对账掉）。**不做**"自己先摘再发"：中间失败会让消息两头都不在。 */
-      await store.enqueue(tabId, { text: row.text, images: row.images, behavior: 'steer' });
+      /* 「插话」不是"再发一条 steer"——那会在 pi 里留下**同一句话两份**（原 followUp
+         还在，下一次对账又冒一条新的）。走 store 的事务：clear_queue → 摘掉这一条 →
+         尾巴放回 → 这一条按 steer 发一次（2026-12-10 用户报"变成 2 条"）。 */
+      const r = await store.steer(tabId, row.id);
+      if (!r.ok) toast.error(`插话发送失败：${r.error}`);
+      else if (r.delivered) toast.info('这一条已经开始发送了，没能插话；队列其余部分保持原样');
     } catch (e) {
       toast.error(`插话发送失败：${String(e)}`);
     }
@@ -392,8 +394,16 @@ function QueueRowView({
               className="pg-queue-act"
               data-steer=""
               aria-label="插话发送"
-              title={running ? '插话发送：下一个步进边界插进当前回合' : '仅运行中可插话发送'}
-              disabled={disabled || !running || paused || row.ownership === 'foreign'}
+              title={
+                row.target !== 'followUp'
+                  ? '已经在当前回合的插话队列里'
+                  : running
+                    ? '插话发送：下一个步进边界插进当前回合'
+                    : '仅运行中可插话发送'
+              }
+              disabled={
+                disabled || !running || paused || row.ownership === 'foreign' || row.target !== 'followUp'
+              }
               onClick={onSteer}
             >
               <Icon name="send" size={13} />

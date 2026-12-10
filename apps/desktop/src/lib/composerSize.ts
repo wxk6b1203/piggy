@@ -13,6 +13,19 @@
 export const COMPOSER_INPUT_MIN_H = 36;
 /** 与 `styles.css` 的 `.pg-composer-input { max-height }` 同值（DSH 原值 336）。 */
 export const COMPOSER_INPUT_MAX_H = 336;
+/**
+ * 自动增高最多到 **8 行**（2026-12-10 用户要求："自动加行到不超过 8 行，然后才滚动"）。
+ *
+ * 8 × 行高 24 + 上内边距 4（`.pg-composer-input` 的 `padding: 4px 8px 0 14px`）。
+ * 超过它的内容走 textarea 自己的滚动；手动拖拽仍可把上限拉到 336（约 14 行）。
+ */
+export const COMPOSER_INPUT_AUTO_MAX_H = 8 * 24 + 4;
+
+/** 把 `scrollHeight` 收成自动档高度：最少 36、最多 8 行。 */
+export function autoComposerInputHeight(contentHeight: number): number {
+  if (!Number.isFinite(contentHeight)) return COMPOSER_INPUT_MIN_H;
+  return Math.min(COMPOSER_INPUT_AUTO_MAX_H, Math.max(COMPOSER_INPUT_MIN_H, Math.round(contentHeight)));
+}
 
 /** 把任意高度收进 [36, 336]；NaN / Infinity 退回最小值（不写 NaN 到 style）。 */
 export function clampComposerInputHeight(h: number): number {

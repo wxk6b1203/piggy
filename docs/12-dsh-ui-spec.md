@@ -600,6 +600,13 @@ DOM（`MessageItem.tsx:184-228`）：`div.userRow > div.userStack > [div.attachm
 .thinkBody { padding: 4px 0 4px calc(22px + var(--dsh-content-font-delta, 0px)); min-width:0 }
 ```
 
+> **Piggy 落地（2026-12-10 用户要求）**：上面这条 `position: sticky` 照抄了，但
+> `.pg-vrow` 的 `transform + content-visibility:auto` 会让 sticky **完全不跟滚动**
+> （Chrome 实测：头一直停在初始位置）。展开思考时把该行改成 `transform:none` +
+> `top: var(--pg-row-start)`（Transcript 把虚拟化起点也写成 CSS 变量）并打开
+> `content-visibility`，三处一起才粘住；`background: var(--pg-bg-app)` 必须不透明。
+> 折叠/展开只影响这一行，虚拟化位置不变。
+
 **Markdown 阶梯**（`#12-packages/client/ui-primitives/src/markdown/MarkdownText.module.css`）：
 
 | 元素 | 规则 |

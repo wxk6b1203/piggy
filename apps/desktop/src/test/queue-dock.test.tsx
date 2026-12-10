@@ -768,3 +768,65 @@ describe('一轮落定', () => {
     expect(rowTexts()).toEqual(['重复']);
   });
 });
+
+/* ────────────────── 行内「插话发送」：移出队列，不是复制一条 ────────────────── */
+
+describe('行内「插话发送」', () => {
+  const promptsOf = (text: string) => prompts().filter((p) => p.args.message === text);
+
+  it('第一条插话：只发一次 steer，原 followUp 摘掉，尾巴按原序放回', async () => {
+    mountDom(<SessionWorkspaceComposer tabId={TAB} />);
+    setStreaming(true);
+    await enqueueVia('A');
+    await enqueueVia('B');
+    await click('.pg-queue-head-toggle');
+    calls = [];
+
+    await click('[data-steer]', 0);
+    await flush();
+    await flush();
+
+    expect(promptsOf('A')).toHaveLength(1);
+    expect(promptsOf('A')[0]!.args.streamingBehavior).toBe('steer');
+    expect(promptsOf('B')).toHaveLength(1);
+    expect(promptsOf('B')[0]!.args.streamingBehavior).toBe('followUp');
+    expect(piQueue.steering).toEqual(['A']);
+    expect(piQueue.followUp).toEqual(['B']);
+    // 影子也必须各只有一条：老实现是"再发一条 steer"，队列里会变成 A、B、A
+    expect(rowTexts().filter((t) => t === 'A')).toHaveLength(1);
+    expect(rowTexts().filter((t) => t === 'B')).toHaveLength(1);
+  });
+
+  it('插话中间那一条：前缀只重发一次，不重复投递', async () => {
+    mountDom(<SessionWorkspaceComposer tabId={TAB} />);
+    setStreaming(true);
+    await enqueueVia('A');
+    await enqueueVia('B');
+    await enqueueVia('C');
+    await click('.pg-queue-head-toggle');
+    calls = [];
+
+    await click('[data-steer]', 1);
+    await flush();
+    await flush();
+
+    expect(promptsOf('B')).toHaveLength(1);
+    expect(promptsOf('B')[0]!.args.streamingBehavior).toBe('steer');
+    expect(promptsOf('A')).toHaveLength(1);
+    expect(promptsOf('C')).toHaveLength(1);
+    expect(piQueue.steering).toEqual(['B']);
+    expect(piQueue.followUp).toEqual(['A', 'C']);
+    expect(rowTexts().filter((t) => t === 'B')).toHaveLength(1);
+  });
+
+  it('已经在 steering 队列里的行不再提供插话（不然就是第二次投递）', async () => {
+    mountDom(<SessionWorkspaceComposer tabId={TAB} />);
+    setStreaming(true);
+    await type('插话');
+    await press('Enter', { meta: true });
+    const btn = domContainer().querySelector('[data-steer]') as HTMLButtonElement | null;
+    // 只有一条 steering 行：列表默认展开（total === 1），按钮存在但应禁用
+    expect(btn).not.toBeNull();
+    expect(btn!.disabled).toBe(true);
+  });
+});

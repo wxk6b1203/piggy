@@ -703,6 +703,26 @@ body {
 }
 .pg-thinkrow[data-state='running'] .pg-trow-summary > * { overflow: visible; text-overflow: clip; }
 .pg-thinkrow [data-thinking-body] { padding: 2px 0 6px; }
+/* 展开的思考：标题行**贴顶**（2026-12-10 用户要求）。
+   思考正文动辄几千字，展开后想合上得先滚回顶部 —— 把标题行做成 sticky，滚到中间
+   也能直接点到。约束范围是这个 `.pg-thinkrow` 自身：正文结束、后面的回答开始时，
+   标题会跟着这一行离开，不会一直盖在回答上面。
+   背景必须铺不透明色：否则下面的思考文字会从标题行后面透出来。
+   ⚠️ 虚拟化行 `.pg-vrow` 的 `transform + content-visibility:auto` 会让浏览器把
+   sticky 当成"相对这个被包含的行"而不是窗口（实测：sticky 完全不跟）——展开思考时
+   把这一行的 `transform` 换成等价的 `top`（`--pg-row-start` 由 Transcript 提供）
+   并把 `content-visibility` 打开，三处一起才生效。
+   （`:has()` 在 Tauri 的 WebView2 / 现代 Safari 都可用；不用 React 状态是因为
+   "思考展开"记在 ThinkingRow 内部，父行不需要为它重渲染。） */
+.pg-vrow:has(.pg-thinkrow[data-open]) {
+  content-visibility: visible;
+  transform: none !important;
+  top: var(--pg-row-start, 0px) !important;
+}
+.pg-thinkrow[data-open] .pg-thinkrow-head {
+  position: sticky; top: 0; z-index: 3;
+  background: var(--pg-bg-app);
+}
 /* ── 会话内提示行（正在重试模型请求 / 正在压缩）─────────────────────────────
    用户 2026-09-25："本会话内的提示，比如重试中这种，不要展示全局，展示在会话内即可"。
    数值逐条抄 DSH `MessageItem.module.css` 的 `.retryRow` / `.retrySummary` / `.retryDetails`：

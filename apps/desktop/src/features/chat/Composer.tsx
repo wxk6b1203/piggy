@@ -8,11 +8,12 @@
  * pi 的 `get_commands` 不返回它们）+ pi 的扩展/prompt/skill 命令。
  * 内建命令在提交前被拦下就地执行——否则模型会收到字符串 `/compact`。
  */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { observeComposition } from '@/lib/keyboardComposition';
 import { toast } from '@/lib/feedback';
 import { cmd } from '@/lib/ipc';
 import {
+  autoComposerInputHeight,
   COMPOSER_INPUT_MIN_H,
   resizeComposerInputHeight,
 } from '@/lib/composerSize';
@@ -266,6 +267,36 @@ export function SessionWorkspaceComposer({ tabId }: { tabId: string }) {
 
   useEffect(() => () => composition.dispose(), [composition]);
 
+  /* ── 自动增高（2026-12-10 用户要求）──────────────────────────────────────
+     以前只用 `rows={换行数}` 撑高度：**一个长段落即使折成 3 行，换行数仍是 1**，
+     于是两行左右就开始出滚动条。现在按 `scrollHeight` 量真实内容高度，最少 1 行、
+     最多 8 行（`COMPOSER_INPUT_AUTO_MAX_H`），超过才滚动。
+     手动拖出来的高度（`inputHeight !== null`）优先：那是用户明确要的尺寸，
+     内容再长也不自动改；双击把手回到自动档。 */
+  useLayoutEffect(() => {
+    const el = areaRef.current;
+    if (!el || inputHeight !== null) return;
+    el.style.height = 'auto';
+    el.style.height = `${autoComposerInputHeight(el.scrollHeight)}px`;
+  }, [text, inputHeight]);
+
+  /* 面板被拖宽/拖窄时换行数会变，高度要跟着重算。只认**宽度变化**：
+     ResizeObserver 也会在高度变化时回调，不拦就会自己触自己。 */
+  useEffect(() => {
+    const el = areaRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let width = el.clientWidth;
+    const ro = new ResizeObserver(() => {
+      if (el.clientWidth === width) return;
+      width = el.clientWidth;
+      if (inputHeight !== null) return;
+      el.style.height = 'auto';
+      el.style.height = `${autoComposerInputHeight(el.scrollHeight)}px`;
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [inputHeight]);
+
   // 键盘移动后把选中项滚进视野（jsdom 没有 scrollIntoView，测试里跳过）
   useEffect(() => {
     const el = slashRef.current?.querySelector('[data-active="true"]');
@@ -511,7 +542,8 @@ export function SessionWorkspaceComposer({ tabId }: { tabId: string }) {
             }}
             onKeyDown={onKeyDown}
             onPaste={onPaste}
-            rows={Math.min(6, Math.max(1, text.split('\n').length))}
+            /* 高度由上面的 scrollHeight effect 管；rows=1 只是没有 JS 布局时的初值 */
+            rows={1}
           />
           {slash && slash.items.length > 0 && (
             <div className="pg-slash" ref={slashRef} role="listbox" aria-label="指令补全">

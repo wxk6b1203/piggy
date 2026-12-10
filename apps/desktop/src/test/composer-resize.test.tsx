@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 /**
- * 输入卡可拉伸（2026-12-10 用户要求）：
+ * 输入卡高度（2026-12-10 用户要求）：
  *   · 顶边把手向上拖 = 输入框变高，向下拖 = 变矮；
- *   · 高度收在 [36, 336]（与 `styles.css` 的 min/max-height 同值）；
- *   · 双击恢复自动高度（`height` 内联样式消失，回到按 `rows` 自适应）。
+ *   · 拖拽高度收在 [36, 336]；自动档按内容长到 **8 行**（196px），超过才滚动；
+ *   · 双击恢复自动高度（回到 scrollHeight 驱动）。
  *
  * 组件的拖拽用指针事件驱动；jsdom 没有 `setPointerCapture`，组件里是可选调用，
- * 所以这里直接把 `pointerdown/move/up` 派发到把手上即可。
+ * 所以这里直接把 `pointerdown/move/up` 派发到把手上即可。jsdom 也没有布局，
+ * 自动增高用可写的 `scrollHeight` 伪造。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
@@ -23,6 +24,8 @@ vi.mock('@/lib/feedback', () => ({
 
 import { SessionWorkspaceComposer } from '@/features/chat/Composer';
 import {
+  autoComposerInputHeight,
+  COMPOSER_INPUT_AUTO_MAX_H,
   COMPOSER_INPUT_MAX_H,
   COMPOSER_INPUT_MIN_H,
   clampComposerInputHeight,
@@ -54,6 +57,17 @@ async function pointer(type: string, clientY: number): Promise<void> {
   });
 }
 
+/** 输入文本：受控输入必须用原生 setter 绕过 React 的 value tracker。 */
+async function type(value: string): Promise<void> {
+  const el = input();
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')!.set!;
+  await act(async () => {
+    setter.call(el, value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    await Promise.resolve();
+  });
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   invokeMock.mockImplementation(async (name: string) => {
@@ -76,17 +90,26 @@ describe('composerSize（纯函数）', () => {
     expect(resizeComposerInputHeight(100, 40)).toBe(60);
   });
 
-  it('上限 336 / 下限 36，NaN 退回最小值', () => {
+  it('拖拽上限 336 / 下限 36，NaN 退回最小值', () => {
     expect(resizeComposerInputHeight(300, -10_000)).toBe(COMPOSER_INPUT_MAX_H);
     expect(resizeComposerInputHeight(50, 10_000)).toBe(COMPOSER_INPUT_MIN_H);
     expect(clampComposerInputHeight(Number.NaN)).toBe(COMPOSER_INPUT_MIN_H);
     expect(clampComposerInputHeight(Number.POSITIVE_INFINITY)).toBe(COMPOSER_INPUT_MIN_H);
   });
+
+  it('自动增高上限是 8 行（196px），不是拖拽上限 336', () => {
+    expect(COMPOSER_INPUT_AUTO_MAX_H).toBe(196);
+    expect(autoComposerInputHeight(0)).toBe(COMPOSER_INPUT_MIN_H);
+    expect(autoComposerInputHeight(100)).toBe(100);
+    expect(autoComposerInputHeight(10_000)).toBe(COMPOSER_INPUT_AUTO_MAX_H);
+    expect(autoComposerInputHeight(Number.NaN)).toBe(COMPOSER_INPUT_MIN_H);
+  });
 });
 
 describe('输入卡顶边拖拽', () => {
   it('向上拖 → 写内联高度；继续拖不会超过 336', async () => {
-    expect(input().style.height).toBe('');
+    // 自动档在 jsdom 里量到 0 → 落到最小高度 36
+    expect(input().style.height).toBe(`${COMPOSER_INPUT_MIN_H}px`);
     // jsdom 里 getBoundingClientRect 是 0 → 起点退回最小高度 36
     await pointer('pointerdown', 300);
     await pointer('pointermove', 200);
@@ -108,7 +131,7 @@ describe('输入卡顶边拖拽', () => {
     await pointer('pointerup', 100 + 10_000);
   });
 
-  it('双击恢复自动高度（内联 height 清掉）', async () => {
+  it('双击恢复自动高度（回到 scrollHeight 驱动）', async () => {
     await pointer('pointerdown', 300);
     await pointer('pointermove', 260);
     expect(input().style.height).toBe('76px');
@@ -118,7 +141,7 @@ describe('输入卡顶边拖拽', () => {
       handle().dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
       await Promise.resolve();
     });
-    expect(input().style.height).toBe('');
+    expect(input().style.height).toBe(`${COMPOSER_INPUT_MIN_H}px`);
   });
 
   it('键盘可达：↑ 变高、↓ 变矮', async () => {
@@ -133,5 +156,41 @@ describe('输入卡顶边拖拽', () => {
       await Promise.resolve();
     });
     expect(input().style.height).toBe('36px');
+  });
+});
+
+describe('输入卡自动增高', () => {
+  it('按 scrollHeight 长高，最多 8 行；超过之后才滚动', async () => {
+    const el = input();
+    let scroll = 300;
+    Object.defineProperty(el, 'scrollHeight', { configurable: true, get: () => scroll });
+
+    await type('一段很长、会折成很多行的文字');
+    expect(el.style.height, '超过 8 行应当夹到 196px，而不是拖拽上限 336').toBe(
+      `${COMPOSER_INPUT_AUTO_MAX_H}px`,
+    );
+
+    scroll = 100;
+    await type('两行左右');
+    expect(el.style.height, '内容变少时高度要跟着回落').toBe('100px');
+
+    scroll = 0;
+    await type('');
+    expect(el.style.height).toBe(`${COMPOSER_INPUT_MIN_H}px`);
+  });
+
+  it('手动拖出来的高度优先，内容再长也不自动改', async () => {
+    const el = input();
+    const scrollHeight = Object.getOwnPropertyDescriptor(el, 'scrollHeight');
+    Object.defineProperty(el, 'scrollHeight', { configurable: true, value: 300 });
+
+    await pointer('pointerdown', 300);
+    await pointer('pointermove', 200);
+    expect(el.style.height).toBe('136px');
+    await type('很长很长');
+    expect(el.style.height, '手动尺寸被自动增高覆盖了').toBe('136px');
+
+    // 还原伪装，避免影响后续用例（这个元素只在当前用例里）
+    if (scrollHeight) Object.defineProperty(el, 'scrollHeight', scrollHeight);
   });
 });

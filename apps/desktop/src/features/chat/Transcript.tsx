@@ -30,7 +30,7 @@
  * （`hasNewer`）右下角并排「继续往下」与「回到最新」。
  */
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useStore } from 'zustand';
 import { useAppConfig, type TranscriptDetail } from '@/stores/appConfig';
 import { defaultOpen, useTurnFold } from '@/stores/turnFold';
@@ -405,7 +405,10 @@ export function Transcript({ tabId }: { tabId: string }) {
                   left: 0,
                   width: '100%',
                   transform: `translateY(${vi.start}px)`,
-                }}
+                  /* 展开思考时 CSS 会把 transform 关掉、改用 top 定位（sticky 在
+                     transform 祖先里不跟滚动），所以把 start 也交出去。 */
+                  '--pg-row-start': `${vi.start}px`,
+                } as CSSProperties}
               >
                 {(() => {
                   const plan = plans.get(id);
