@@ -275,14 +275,22 @@ pi 自己 `bash` 工具起的子进程仍然拿不到 `git`/`python`/用户自�
    改成"`active_tools_for(ReadOnly, …)` 的结果里不许出现 write/edit"
    （`pi/process.rs::override_type_plugin_does_not_widen_a_restricted_allowlist`）。
 
-6. **目录必须登记进两个 SKU 的 `bundle.resources`，而且要用 `**/*`**（2026-10-09 补）：
-   `pi-plugins/` 是 10-06 进来的，而资源清单里**从来没登记过它** → 打包产物零插件；
-   更阴的是**在构建机上直接跑那个 `.app` 会看起来完全正常**（`pi/resources.rs` 的第三候选
-   `CARGO_MANIFEST_DIR` 正好命中源码树），换台机器才消失。
+6. **目录必须登记进两个 SKU 的 `bundle.resources`，并且用目录条目而不是通配符**（2026-10-09 补，2026-12-13 修正）：
+   最初漏登记 → 打包产物零插件；更阴的是**在构建机上直接跑那个 `.app` 会看起来完全正常**
+   （`pi/resources.rs` 的第三候选 `CARGO_MANIFEST_DIR` 正好命中源码树），换台机器才消失。
    现在由两条闸门守着：`pi/plugins.rs::both_skus_register_the_plugin_directory`（rust 作业）
    与 `src/test/plugin-contract.test.ts`（frontend 作业）。
-   `*` 不跨目录分隔符（glob crate），写成 `resources/pi-plugins/*` 会把 `pi-todo/src/*.ts` 全漏掉
-   —— 与 `resources/pi/**/*` 是同一个坑（§3 第 6 条）。
+
+   ⚠️ 2026-12-13 实测：**写成 `resources/pi-plugins/**/*` 仍然不够**。Tauri 2.11.5 打 full SKU 时，
+   资源数组里先有 `resources/pi/**/*`、后有 `resources/pi-plugins/**/*`，bundler 只把插件
+   **顶层文件**（`index.ts`、`piggy-plugin.json`、`LICENSE`）拷进
+   `Contents/Resources/resources/pi-plugins/<name>/`，`pi-todo/src/*.ts`、`pi-guardrails/src/*.ts`
+   全部丢失 → 插件目录不完整，pi 加载时少模块。把两条顺序对调能绕过，但依赖顺序太脆。
+   现在两个 SKU 都写成**目录条目** `"resources/pi-plugins"`：`ResourcePaths` 对目录走 `WalkDir`，
+   与相邻的 `resources/pi/**/*` 无关，全套源码（含 `src/`）都会落进包。
+   复验方式：`tauri build --debug --bundles app --config src-tauri/tauri.full.conf.json` 后
+   看 `Piggy.app/Contents/Resources/resources/pi-plugins/*/src/*.ts` 是否齐全
+   （或跑 `pnpm --filter @piggy/desktop bundle:check`，见脚本用法）。
 
 ### 2.2c 收录第三方插件（`scripts/vendor-plugin.mjs`）
 
@@ -307,7 +315,7 @@ node apps/desktop/scripts/vendor-plugin.mjs --check   # CI 跑这条：文件内
 
 收录完有两步收尾（脚本会提醒）：把名字加进 `config/app.rs::default_bundled_plugins()`、
 跑一次 `node apps/desktop/scripts/pi-plugin-probe.mjs`（真 pi 能不能加载它），
-以及确认新目录被两个 SKU 的 `bundle.resources` 的 `resources/pi-plugins/**/*` 覆盖（闸门会自动查）。
+以及确认新目录被两个 SKU 的 `bundle.resources` 的 `resources/pi-plugins` 目录条目覆盖（闸门会自动查）。
 还要把许可证登记进 `THIRD_PARTY_NOTICES.md` 与 `legal.rs::THIRD_PARTY`
 （两份互为金标，但**两边同缺时测试是绿的** —— pi-todo 就漏了三天，见 docs/15 规矩 134）。
 

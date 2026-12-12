@@ -156,6 +156,7 @@ piggy/
 - **发现顺序**：见 02 §2.1（显式路径 > PI_BIN > 内置 > PATH）；
 - **版本策略**：Piggy 版本 ↔ pi 版本成对锚定（02 §9 契约矩阵验证该组合）；运行时 `pi --version` 门禁照常；"pi 运行时应用内更新"（拉取新 standalone，opt-in）= M3 评估；
 - **双 SKU**：`full`（捆绑 pi，默认）/ `lite`（不捆绑，体积敏感用户自装 pi）——同一构建管线，bundle.resources 条件化；
+- **插件资源**：两个 SKU 都用**目录条目** `resources/pi-plugins`（不要用 `**/*`，Tauri 2.11.5 的 full bundler 会漏 `*/src/*.ts`，见 17 §2.2b 第 6 条）；打包后跑 `pnpm --filter @piggy/desktop bundle:check` 核对产物里 31 个插件文件齐全；
 - **认证不捆绑**：pi 仍读 `~/.pi/agent/`（auth.json/API key）；首启 onboarding 检测未认证 → 引导 API Key 表单或内嵌终端 `/login`（M4）；构建 standalone 用 `--offline-model-data` 免首次联网拉模型目录；
 - **契约矩阵**：CI contract 作业增加"用捆绑产物跑 C1–C10"项（发布前必过）。
 

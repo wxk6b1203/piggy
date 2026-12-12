@@ -50,6 +50,7 @@ both CI static gates, single-test commands.
 | Rebuild the bridge artifact after editing `packages/piggy-bridge` | `pnpm build:bridge` |
 | CI static gates | `node apps/desktop/scripts/check-pi-pin.mjs`, `node apps/desktop/scripts/vendor-plugin.mjs --check` |
 | Browser gates (need `pnpm dev` running + Chrome) | `pnpm --filter @piggy/desktop ui:startup`, `pnpm --filter @piggy/desktop ui:issues`, `pnpm --filter @piggy/desktop ui:debug -- --strict` |
+| Bundle resources (after `tauri build --debug --bundles app`) | `pnpm --filter @piggy/desktop bundle:check` |
 | Perf smoke (S1/S3, budget-asserting) | `pnpm --filter @piggy/desktop perf:lite` (`perf` = full S1–S6) |
 | Contract tests against real pi (C1–C15, burns tokens) | `pnpm test:contract` — needs pi on `PATH` and a configured provider |
 

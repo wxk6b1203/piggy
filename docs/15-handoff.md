@@ -20,6 +20,7 @@ DSH UI 对齐 + 权限档位 + pi 打包修复 + **子代理双层（M3）** + �
 | `ui:startup` | 全绿，第 4 段覆盖：右栏 Fleet 面板 → A 层启动 3 条 lane（scout/review/build，验证 camelCase 参数名）→ steer 回车清空 → B 层刷新后 PIGGY:1 载荷落到面板（reviewer · correctness）→ **斜杠补全真滚动**（52 行、`scrollHeight 1508 > clientHeight 258`、`scrollTop` 真的变了、滚到底最后一条在可视区内）→ **代码块真高亮**（4 张卡 / diff 1 增 1 删 1 块头带底色 / go 的 token 有 4 种颜色 / 静默失败数 0） |
 | `ui:issues`（2026-12-11） | **三项报障回归**：① 只有 `[思考, 正文]` 的一轮折叠头可点、折叠时思考行不露、展开后回来；② 展开一个折着的回合时 MutationObserver（commit 后、ResizeObserver 前）看不到任何可见行相交（红检实测旧实现 6 行叠在同一 `top`、66px 重叠）；③ `write` 同路径 `+4 -1`（write+edit 累加）、write-only diff 页画出 `+3` 并写明"没有旧内容"；④ 多行命令展开后 3 行全在、独立复制按钮复制出原文。连续 3 轮全绿 |
 | `vitest`（2026-12-11 本轮） | **82 文件 / 826 passed**，exit 0（新增/更新：turn-fold 2 条、tool-row 2 条、diff-view 1 条、changed-files-timing 1 条）。`pnpm typecheck` / `pnpm lint` / `pnpm build` / `perf:lite` 均通过 |
+| `bundle:check`（2026-12-13） | **full / lite 两个 SKU 的 App 产物**：`pi-plugins` 31 个文件逐个比对（sha256），`pi-ask` / `pi-todo` / `pi-guardrails` 的清单入口都在；红检删 `pi-todo/src/tools.ts` 即点名。另用包内 `resources/pi/pi` 真加载三个插件：申报工具全在（含 `todo_enable/todo_write`、`write/edit`） |
 | `ui:startup` 数字口径（本轮新增） | **百分比不许露出 f64 尾巴**（用户报的 `上下文占用 20.316000000000003%`）：先核对夹具**有复现能力**（mock 的原始 `percent` = `15400/75800×100` 必须 >3 位小数），再断言三处显示——环的短标签 `20%`（DSH 整数口径）、环的 title `上下文占用 20.317%（15.400K / 75.800K）`、右栏「上下文」`20.317%` 且与 `data-ctx-percent` 一致。红检实测：把三处改回 `${pct}%` 时门禁逐条点名（原文就是 `20.316622691292878%`） |
 | `ui:startup` 压缩细节（本轮新增） | **压缩行必须看得见细节**：对话行（分页从会话文件读出来那行）断言此前 token / 保留边界 `firstKeptEntryId` / 涉及文件计数 / 摘要调用用量 / 可展开摘要，并断言分页行里**没有** `systemMessage`；轨迹行断言「已压缩」行**可展开**、点开后有保留边界与摘要全文；实时路径断言 `start`+`entry_appended`+`compaction_end(result)` **只多一行**且带 `estimatedTokensAfter`；失败态断言写「压缩失败：…」+ `data-failed`、中断态断言不再留「正在压缩…」。红检实测：把轨迹行改回不可展开 + 对话行去掉两行细节 → 门禁逐条点名（含「点不开 —— 用户报的就是这条」） |
 | `ui:startup` 工具窄行（本轮新增） | **空间利用率**变成可断言的真几何：行高 ≤26（实测 24）、连续三行 ≤76（实测 72）、标题/摘要逐条核对（`读取 · src/module1.ts`、`运行命令 · pnpm test -- --grep boundary-1`，且 `data-summary-source=args`）、折叠时正文**仍在 DOM 里**且 `display:none`、点开出现代码卡片（182px）再点收起。红检实测：把工具行改回默认展开 / 摘要不读参数 / 折叠时卸载正文 / 去掉 `toolCalls` 索引 → 单测与门禁逐条点名 |
@@ -1867,6 +1868,15 @@ pnpm tauri dev                                  # 真机开发（会自己起 Vi
      `writePatchOfCall` 从调用参数的 `content` 合成"全部新增"，同路径多次调用**累加**行数；
      覆写文件看不到删除行，`DiffView` 顶部必须写清"pi 不提供改动前的版本"。
      判据：**拿不到真实 diff 时，可以给"能确定的那一半"，但要在界面上说清少了什么。**
+
+170. **Tauri 2.11.5 的 bundler 会按资源数组顺序漏插件子目录：插件目录登记成目录条目，不要用 `resources/pi-plugins/**/*`。**（2026-12-13 用户报"full 包没打进去 pi-guardrails/todo"）
+     实测 full SKU：`resources` 里先 `resources/pi/**/*`、后 `resources/pi-plugins/**/*`，打出的
+     `Piggy.app/Contents/Resources/resources/pi-plugins/pi-todo/` 只有 `index.ts`/清单/许可证，
+     `src/*.ts` 全丢；把两条顺序对调能绕过，但依赖顺序太脆。两个 SKU 改成目录条目
+     `"resources/pi-plugins"` 后（`ResourcePaths` 对目录走 `WalkDir`），31 个文件全在，
+     用包里的 pi 加载三个插件也都成功。
+     判据：**"配置里登记了"不等于"产物里有"；打包问题必须看打出来的 Resources，并跑
+     `pnpm --filter @piggy/desktop bundle:check`（红检：删一个 `pi-todo/src/tools.ts` 即红）。**
 
 ## 4. 未完成 / 待决策
 

@@ -37,10 +37,10 @@ tauri 用 `glob` crate 展开资源通配符（`tauri-utils/src/resources.rs:250
 所以没有先跑 `fetch-pi-standalone.mjs` 就构 full SKU 会失败 —— 这是有意的，
 比打出一个没有 pi 的包要好。
 
-### 3. 捆绑的 pi 插件目录也要登记（`resources/pi-plugins/**/*`）
+### 3. 捆绑的 pi 插件目录也要登记（`resources/pi-plugins`，目录条目）
 
 `resources/pi/` 是 pi 自己，`resources/pi-plugins/<name>/` 是**随包分发的功能插件**
-（`pi-ask`、`pi-todo`，docs/17 §2.2b）。两者是**两个条目**，只登记前者不会把后者带进包。
+（`pi-ask`、`pi-todo`、`pi-guardrails`，docs/17 §2.2b）。两者是**两个条目**，只登记前者不会把后者带进包。
 
 这个坑 2026-10-09 实测踩过：插件目录 10-06 就进来了，而两个 SKU 的 `resources` 里
 **都没有它**。症状是"打包完全成功、功能静默消失"，而且**在构建机上直接跑那个 `.app`
@@ -51,7 +51,12 @@ tauri 用 `glob` crate 展开资源通配符（`tauri-utils/src/resources.rs:250
 `src/pi/plugins.rs::both_skus_register_the_plugin_directory` 与
 `apps/desktop/src/test/plugin-contract.test.ts`。
 
-同样必须用 `**/*`：`pi-todo/src/*.ts` 在子目录里，`*` 打不进包（同规则 2）。
+⚠️ **不要写回 `resources/pi-plugins/**/*`**（2026-12-13 实测）：Tauri 2.11.5 的 bundler 在
+`resources/pi/**/*` 之后处理这个 glob 时，只拷插件顶层文件，`pi-todo/src/*.ts`、
+`pi-guardrails/src/*.ts` 全丢 → 插件运行期缺模块。两个 SKU 现在都登记
+`"resources/pi-plugins"` **目录条目**（走 `WalkDir`，与顺序无关）。
+复验：`pnpm --filter @piggy/desktop bundle:check`（默认看 debug App 的 Resources），
+或手工看 `Piggy.app/Contents/Resources/resources/pi-plugins/*/src/*.ts`。
 
 ## 用自定义（fork）的 pi
 

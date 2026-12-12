@@ -8,7 +8,7 @@
       "resources/piggy-subagent-policy.md",
       "resources/pi-LICENSE.txt",
       "resources/pi/**/*",
-      "resources/pi-plugins/**/*"
+      "resources/pi-plugins"
     ]
   }
 }

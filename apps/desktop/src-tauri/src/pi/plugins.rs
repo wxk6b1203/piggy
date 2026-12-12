@@ -389,8 +389,11 @@ mod tests {
     /// `CARGO_MANIFEST_DIR` 正好命中源码树）。这种"打包完全成功、功能静默消失"
     /// 与 `pi-LICENSE.txt` 那次是同一类（docs/15 规矩 4），所以同样用测试钉住。
     ///
-    /// 必须用 `**/*`：tauri 用 `glob` crate，`*` **不跨目录分隔符**，
-    /// 写成 `resources/pi-plugins/*` 会把 `pi-todo/src/*.ts` 全漏掉（docs/17 §3 第 6 条）。
+    /// 必须登记成**目录条目**（`resources/pi-plugins`，不带通配符）：
+    /// 2026-12-13 实测 Tauri 2.11.5 的 full SKU bundler 在 `resources/pi/**/*`
+    /// 之后处理 `resources/pi-plugins/**/*` 时只拷插件顶层文件，`pi-todo/src/*.ts`
+    /// 全丢；目录条目走 WalkDir，结果与顺序无关。`**/*` 仍会匹配（含子目录），
+    /// 但不要退回它 —— 那是这次打包缺文件的直接原因（docs/17 §2.2b 第 6 条）。
     #[test]
     fn both_skus_register_the_plugin_directory() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -403,7 +406,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{conf} 里没有 bundle.resources"));
             let items: Vec<&str> = list.iter().filter_map(|v| v.as_str()).collect();
             assert!(
-                items.contains(&"resources/pi-plugins/**/*"),
+                items.contains(&"resources/pi-plugins"),
                 "{conf} 的 bundle.resources 没登记插件目录（打包产物会一个插件都没有）：{items:?}"
             );
         }

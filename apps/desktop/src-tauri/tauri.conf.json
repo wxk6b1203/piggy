@@ -39,7 +39,7 @@
       "resources/piggy-bridge.js",
       "resources/piggy-subagent-policy.md",
       "resources/pi-LICENSE.txt",
-      "resources/pi-plugins/**/*"
+      "resources/pi-plugins"
     ]
   },
   "plugins": {
