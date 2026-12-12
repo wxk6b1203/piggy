@@ -158,6 +158,43 @@ describe('工具窄行渲染', () => {
     expect(row.querySelector('.pg-trow-summary')!.textContent).toBe('Error: command not found');
   });
 
+  it('bash 展开：完整多行命令（摘要只取首行），复制按钮复制的是命令', async () => {
+    const command = 'cd /c/Users/x/proj\nmvn -q test-compile\necho done, exit=$?';
+    mountDom(
+      <MessageView
+        view={toolView('bash', 'cb', 'done, exit=0') as never}
+        call={{ name: 'bash', args: { command } }}
+      />,
+    );
+    const root = domContainer();
+    expect(root.querySelector('.pg-trow-summary')!.textContent, '摘要仍按 DSH 口径只取首行').toBe(
+      'cd /c/Users/x/proj',
+    );
+    await act(async () => {
+      (root.querySelector('[data-disclosure-row]') as HTMLElement).click();
+    });
+    const block = root.querySelector('[data-command-block]')!;
+    expect(block, '展开后没有完整命令块').not.toBeNull();
+    expect(block.querySelector('.pg-commandblock-pre')!.textContent).toBe(command);
+    expect(block.querySelector('.pg-commandblock-btn')!.getAttribute('aria-label')).toBe('复制完整命令');
+  });
+
+  it('write 展开：没有 details.patch 也画合成 diff，摘要显示新增行数', async () => {
+    mountDom(
+      <MessageView
+        view={toolView('write', 'cw', 'Successfully wrote to src/new.ts') as never}
+        call={{ name: 'write', args: { path: 'src/new.ts', content: 'line 1\nline 2\n' } }}
+      />,
+    );
+    const root = domContainer();
+    expect(root.querySelector('[data-diff-stat]')!.textContent, 'write 的 +N 没显示').toContain('+2');
+    await act(async () => {
+      (root.querySelector('[data-disclosure-row]') as HTMLElement).click();
+    });
+    expect(root.querySelector('.pg-diff'), 'write 展开后没有 diff 块').not.toBeNull();
+    expect(root.querySelectorAll('.pg-diff-line[data-diff-kind="add"]').length).toBeGreaterThan(0);
+  });
+
   it('空结果：只有标题、没有摘要，也不可展开', () => {
     mountDom(<MessageView view={toolView('bash', 'c4', '') as never} call={undefined} />);
     const row = domContainer().querySelector('[data-tool-row]')!;

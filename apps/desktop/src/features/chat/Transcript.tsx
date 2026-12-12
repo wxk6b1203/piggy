@@ -83,6 +83,10 @@ export function Transcript({ tabId }: { tabId: string }) {
     estimateSize: () => 88,
     overscan: 6,
     getItemKey: (i) => ids[i] ?? `row-${i}`,
+    /* 折叠展开时下面会在 layout effect 里同步重测行高；`flushSync` 在 React 生命周期
+       内会被拒（控制台报错），测量带来的重渲染走普通调度即可 —— 当前帧的位置由
+       那次 effect 直接写进 DOM。 */
+    useFlushSync: false,
   });
 
   /* 行几何的适配器：**只造一次**，里面读最新的 ids 与虚拟化器。
@@ -253,7 +257,10 @@ export function Transcript({ tabId }: { tabId: string }) {
   }, [tabId, ids, commitSeq, streaming, pendingQuestions]);
 
   const plans = useMemo(() => {
-    const out = new Map<string, { fold?: TurnFold; folded: boolean; open: boolean; turnKey: string }>();
+    const out = new Map<
+      string,
+      { fold?: TurnFold; folded: boolean; open: boolean; turnKey: string; hideReasoning?: boolean }
+    >();
     if (detail === 'verbose') return out; // 完全展开档：连标题行都不画
     const tab = useMessages.getState().tabs[tabId];
     const keyOf = (index: number): string => {
@@ -275,6 +282,16 @@ export function Transcript({ tabId }: { tabId: string }) {
         if (!id || id === headId) continue;
         out.set(id, { folded, open, turnKey });
       }
+      /* 最终回答自带思考时，行本身不折（正文要留），折叠状态下只藏思考
+         （DSH `AssistantNodeView` 的 `reasoningHidden`）。 */
+      const answerId = fold.answerIndex === null ? undefined : ids[fold.answerIndex];
+      if (answerId && folded && fold.inlineReasoning) {
+        const answer = out.get(answerId);
+        out.set(answerId, {
+          ...(answer ?? { folded: false, open, turnKey }),
+          hideReasoning: true,
+        });
+      }
     }
     return out;
   }, [folds, ids, detail, foldMemory, tabId]);
@@ -286,15 +303,19 @@ export function Transcript({ tabId }: { tabId: string }) {
      那段行被折起来时，卡片照样渲染（折叠只藏过程行，不藏卡片）。
 
      数据：路径来自工具调用参数（`editedCallsOf`），加删行数来自工具结果的 `details.patch`
-     （`changeStats`，在结果索引时算过一次）。拿不到行数的文件只显示路径 —— 不臆造数字。 */
+     （`changeStats`）；`write` 没有 patch 时用调用参数的 content 合成一份"全部新增"，
+     并把 `synthetic` 带到卡片 tooltip 上。**同一路径的多次调用要累加**：先 `write`
+     后 `edit` 的文件如果只取第一次出现的调用，后面那次真实 patch 就永远进不了卡片
+     （用户 2026-12-11 报的"总结卡片有一部分的 diff 没有显示"）。 */
   const tailChanged = useMemo(() => {
     const out = new Map<string, ChangedFile[]>();
     const tab = useMessages.getState().tabs[tabId];
     if (!tab) return out;
-    /** 把一段（下标区间）里所有助手行的改动并起来（同一路径取第一次出现的调用 id）。 */
+    /** 把一段（下标区间）里所有助手行的改动并起来（同一路径累加，打开差异时优先真实 patch）。 */
     const collect = (from: number, to: number): ChangedFile[] => {
-      const seen = new Set<string>();
-      const files: ChangedFile[] = [];
+      const byPath = new Map<string, ChangedFile>();
+      /** 这条路径已经有真实 patch（`edit`）可开：后面的 write 合成 diff 不要抢它的 callId。 */
+      const realPaths = new Set<string>();
       for (let i = from; i <= to; i += 1) {
         const row = tab.byId[ids[i] ?? ''];
         if (!row || row.role !== 'assistant' || row.live) continue;
@@ -303,17 +324,33 @@ export function Transcript({ tabId }: { tabId: string }) {
           : []) as ContentBlock[];
         for (const c of editedCallsOf(blocks)) {
           const path = normalizeSeparators(c.path);
-          if (seen.has(path)) continue;
-          seen.add(path);
-          files.push({
-            path,
-            callId: c.callId,
-            added: changeStats[c.callId]?.added ?? null,
-            removed: changeStats[c.callId]?.removed ?? null,
-          });
+          const stat = changeStats[c.callId];
+          let file = byPath.get(path);
+          if (!file) {
+            file = {
+              path,
+              callId: c.callId,
+              added: stat?.added ?? null,
+              removed: stat?.removed ?? null,
+              ...(stat?.synthetic ? { synthetic: true } : {}),
+            };
+            byPath.set(path, file);
+          } else if (stat) {
+            file.added = (file.added ?? 0) + stat.added;
+            file.removed = (file.removed ?? 0) + stat.removed;
+            if (stat.synthetic) file.synthetic = true;
+          }
+          if (!stat) continue;
+          /* 打开差异时优先**真实 patch**（`edit`）；全是 write 时才用最后一次写入。 */
+          if (stat.synthetic) {
+            if (!realPaths.has(path)) file.callId = c.callId;
+          } else {
+            realPaths.add(path);
+            file.callId = c.callId;
+          }
         }
       }
-      return files;
+      return [...byPath.values()];
     };
     /* 没有 user 行的前置段（分页窗口从半途开始）也要有卡片：那一段的下标是
        `[0, 第一个 fold 的 start)`（没有任何 fold 时就是整窗）。 */
@@ -338,6 +375,33 @@ export function Transcript({ tabId }: { tabId: string }) {
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 行数据从 store 现读（与 folds 同一口径）
   }, [tabId, ids, commitSeq, folds, changeStats]);
+
+  /* 折叠开合会让一组行的**高度在同一个 commit 里从 0 变成几十像素**（展开）或反过来。
+     虚拟化器对折叠行缓存的是 0 高；React 用这批旧尺寸渲染，于是展开瞬间这一组行
+     **全部叠在同一个 top 上**。ResizeObserver 要等画完才回报，Chrome 里通常来得及在
+     一帧内补上，但 WebKit/慢机器上就会看到重叠（用户 2026-12-11 的"有概率出现图表重叠"）。
+     这里在绘制前（layout effect）：
+       · 量一遍已挂载行的真实高度并写回虚拟化器（下一帧布局用新尺寸）；
+       · 按测量值**自己累加 top** 写进 DOM —— 不能拿 `getVirtualItems()` 的 start，
+         那还是同一批旧尺寸算出来的（实测展开时 6 行全在 210px）。
+     只在折叠计划/回合尾卡片变化时跑：流式每帧都跑会跟滚动跟随抢位置。 */
+  useLayoutEffect(() => {
+    const root = scrollRef.current;
+    if (!root) return;
+    const resize = (virtualizer as unknown as { resizeItem?: (index: number, size: number) => void }).resizeItem;
+    const rows = [...root.querySelectorAll<HTMLElement>('.pg-vrow[data-index]')]
+      .map((el) => ({ el, index: Number(el.dataset.index) }))
+      .filter((r) => Number.isInteger(r.index))
+      .sort((a, b) => a.index - b.index);
+    if (rows.length === 0) return;
+    let top = rows[0]!.el.offsetTop;
+    for (const { el, index } of rows) {
+      const height = el.offsetHeight;
+      if (resize) resize.call(virtualizer, index, height);
+      el.style.top = `${top}px`;
+      top += height;
+    }
+  }, [plans, tailChanged, virtualizer]);
 
   /* 当前轮次 = 阅读线所在那一轮  /* 当前轮次 = 阅读线所在那一轮  /* 当前轮次 = 阅读线所在那一轮（贴底时 = 已载入窗口的最后一轮）。
      ⚠️ 阅读线**不看瞬时几何**：流式时内容两帧之间长高，几何会把"自己贴的底"读成
@@ -423,7 +487,13 @@ export function Transcript({ tabId }: { tabId: string }) {
                         />
                       ) : null}
                       {plan?.folded ? null : (
-                        <Row tabId={tabId} id={id} baselines={baselines} detail={detail} />
+                        <Row
+                          tabId={tabId}
+                          id={id}
+                          baselines={baselines}
+                          detail={detail}
+                          hideReasoning={plan?.hideReasoning === true}
+                        />
                       )}
                       {tailChanged.has(id) ? (
                         <ChangedFiles
@@ -521,6 +591,7 @@ function Row({
   id,
   baselines,
   detail,
+  hideReasoning = false,
 }: {
   tabId: string;
   id: string;
@@ -528,6 +599,8 @@ function Row({
   baselines: Map<string, TodoItem[]> | null;
   /** 工作步骤展示档位（只有 `compact` 会改行的呈现：落定的思考摘要隐藏） */
   detail: TranscriptDetail;
+  /** 这一行是最终回答、且所属回合折着：只藏思考块，正文照常显示 */
+  hideReasoning?: boolean;
 }) {
   const view = useStore(useMessages, (s) => s.tabs[tabId]?.byId[id] as MessageViewT | undefined);
   /* 工具行的窄摘要要的是**调用参数**（`运行命令 · pnpm test`），而参数在上一条助手消息里
@@ -554,6 +627,7 @@ function Row({
       tabId={tabId}
       detail={detail}
       memory={memory}
+      hideReasoning={hideReasoning}
     />
   );
 }

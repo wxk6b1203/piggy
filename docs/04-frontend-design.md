@@ -634,9 +634,9 @@ DSH `FileDiff.tsx` 与 `DiffBlock.tsx`）：
 
 | 位置 | 内容 | 代码 |
 |---|---|---|
-| 工具行摘要 | `+3 -1`（跟在参数摘要后面；没有 patch 就不显示，不臆造 `+0 -0`） | `ToolRow.tsx` |
+| 工具行摘要 | `+3 -1`（跟在参数摘要后面；真实 patch 或 `write` 合成 patch 才有，不臆造 `+0 -0`） | `ToolRow.tsx` |
 | 工具行正文（展开） | 行内 diff 块：路径行 + 逐 hunk 的增删/上下文行 + `⋯`，**超过 9 行折成头 5 尾 4** | `features/chat/DiffBlock.tsx` |
-| 回合尾「已编辑 N 个文件」卡片 | 总计与**每行**的 `+N -M`；有 patch 才有数字。**头部 → 开文件标签页；底下那一行 → 开 diff 标签页**（没有差异的行退回文件预览） | `features/chat/ChangedFiles.tsx` |
+| 回合尾「已编辑 N 个文件」卡片 | 总计与**每行**的 `+N -M`（含 `write` 合成行数；同路径累加）。**头部 → 开文件标签页；底下那一行 → 开 diff 标签页**（没有任何行数时退回文件预览） | `features/chat/ChangedFiles.tsx` |
 | 改动标签页（点卡片某一行） | 统一/并排两种版式 + 折行 + 「打开文件」；逐 hunk 画 `@@ … @@` 头与两侧行号 | `features/preview/{DiffView,FileDiff}.tsx` |
 
 为什么是**新标签页**而不是 DSH 的右栏 review：Piggy 没有那个面板（用户 2026-09-25
@@ -647,12 +647,19 @@ DSH `FileDiff.tsx` 与 `DiffBlock.tsx`）：
 加删行数**在索引结果时算一次**（`indexToolResult` → `changed`），不在渲染时解析：
 派生值按 `commitSeq` **和 `ids`** 两条依赖重算 —— 只订阅 `commitSeq` 是不够的，
 `hydratePage` 不涨它，于是打开会话时算出的空表会被一路记住（实测：卡片上的
-`+N -M` 永远是空的）。
+`+N -M` 永远是空的）。`changedStatsOf` 对没有 patch 的成功 `write` 再合成一次；
+卡片 tooltip 标 `write 写入`，`DiffView` 也带同一条说明。
 
-保留的差异（都记在 docs/14 的缺口表）：**diff 视图不做语法高亮**（DSH 的 `FileDiff`
-用 shiki 给两侧上色，Piggy 的 shiki 管线挂在整块文本的 `CodeBlock` 上）；
-**`write` 没有 diff**（pi 的 write 结果 `details` 是 `undefined`，覆盖写看不出"原先是什么"，
-硬凑"全部新增"会骗人）。
+**`write` 的合成 diff**（2026-12-11 用户："总结卡片有一部分的 diff 没有显示"）：
+pi 的 `write` 结果 `details` 是 `undefined`，宿主也没有工作区快照，拿不到旧内容。
+旧实现因此一个数字都不显示 —— 页面上新建文件（`write`）整行空白。现在 `lib/diff.ts` 的
+`writePatchOfCall` 从**调用参数** `{path, content}` 合成一份"全部新增"的 patch：
+新建文件这是准确的；覆写文件只少了删除行（不会把删除冒充成新增）。
+卡片行与 `DiffView` 都用它，`DiffView` 顶部明确写"pi 不提供改动前的版本，下面按全部新增显示"。
+同一路径在一轮里被 `write` 后又 `edit` 时，`Transcript` 按路径**累加**加删行数（旧实现
+只取第一次出现的调用 id，后面那次真实 patch 永远进不了卡片），打开 diff 时优先真实 patch。
+保留的差异：**diff 视图不做语法高亮**（DSH 的 `FileDiff` 用 shiki 给两侧上色，Piggy 的
+shiki 管线挂在整块文本的 `CodeBlock` 上）。
 
 ### 2.1.8 提问卡与计划模式（2026-09-25）
 
@@ -727,7 +734,13 @@ Piggy 侧不需要任何新协议：`/plan` 就是 pi 的斜杠命令，自动�
 |---|---|---|
 | 打开输入 | 第一条 user 行 | 永不折 |
 | **过程** | 思考行 / 工具行 / 中间助手消息（带工具调用、或不是最后一条回答的助手行） | 折进那一行 |
-| **最终回答** | 段内**最后一条**有可见正文、且不带工具调用的助手行 | 永不折 |
+| **最终回答** | 段内**最后一条**有可见正文、且不带工具调用的助手行 | 行不折；行内思考算过程 |
+
+最后一条助手消息经常是 `[思考, 正文]` 一条消息：正文必须留着，思考却属于过程。DSH 的口径是
+`inlineReasoning` —— 折叠时**只藏最终回答里的思考块**，正文照常显示
+（`AssistantNodeView` 的 `reasoningHidden`）。Piggy 同样：`FoldRowInput.hasThinking` 让
+"只有一问一答、但回答带思考"的一轮也可折；`Transcript` 只在折叠态给回答行传
+`hideReasoning`，展开回合后思考行回来（`2026-12-11` 用户截图："末尾有一个思考没有收进去"）。
 
 折叠行（`features/chat/TurnFoldRow.tsx`）：**33px**、标题 13px/500
 （`已完成工作` / `已停止` / `处理失败`）、右侧耗时等宽数字 —— 数值照抄 DSH。
@@ -738,7 +751,7 @@ Piggy 侧不需要任何新协议：`/plan` 就是 pi 的斜杠命令，自动�
 那一轮（pi 阻塞在工具里、没有流式行，按 ① 判会误当成已结束，于是把用户要回答的卡一起折起来
 —— 截图实测抓到，见 `FoldRowInput.pendingQuestion`）；③ 中止/失败的回合
 （DSH：*Stopped or failed → whole-Turn collapse is unavailable* —— 过程就是排查现场）；
-④ 段内没有过程（一问一答：标题仍画，只是没有折叠动作，DSH 同款）；
+④ 段内没有过程（一问一答、且回答里没有思考：标题仍画，只是没有折叠动作，DSH 同款）；
 ⑤ 分页窗口从半途开始的那一段（不知道从哪儿开始，不折）。
 
 **四档（`PerfConfig.transcript_detail`，DSH 的 `ui-chat.transcriptView`）**：
@@ -763,6 +776,12 @@ Piggy 侧不需要任何新协议：`/plan` 就是 pi 的斜杠命令，自动�
 2. **折叠记忆的键是会话文件偏移**（`stores/turnFold.ts`），不是行 id：行 id 每次载入现生成，
    偏移来自文件、重开同一会话也不变。而且这个 store 的写入**必须换引用** ——
    zustand 见到"新状态 === 旧状态"就不通知订阅者，就地改会让点击"没反应"（实测踩过）。
+3. **展开折叠时同步推开后续行**：折叠行在虚拟化器里缓存的是 **0 高**；展开的那一次 commit，
+   一组行会从 0 变成几十像素，而 React 仍按旧尺寸给它们同一个 `top`。`Transcript` 在
+   `useLayoutEffect`（`[plans, tailChanged]`）里量一遍已挂载行、`resizeItem` 写回虚拟化器，
+   并按测量值自己累加 `top` 直接写 DOM —— **不能**用 `getVirtualItems().start`，那还是旧尺寸
+   算出来的。不做这一步，6 个过程行在 commit 后同一帧全叠在 `210px`（Playwright 实测
+   66px 重叠，`ui:issues` 第 2 段用 MutationObserver 锁住）。
 
 ### 2.1.5 一轮什么时候算结束（崩 / 休眠 / 没有 `message_end`）
 
@@ -1219,7 +1238,8 @@ micromark+mdast 是 **5.19 ms**（12×）；打包后 parser 栈 min+gzip
 ▸ 读取     · src/module1.ts                    ← 折叠：24px 一行
 ▸ 运行命令 · pnpm test -- --grep boundary-1
 ▸ 搜索     · boundary1\(
-   展开 ↓ 上面那条的完整结果（还是这块代码卡片：高亮 / 行数 / 复制 / 超高展开）
+   展开 ↓ 运行命令先给「命令」块（完整多行脚本 + 独立复制），再给输出卡片；
+           其它行是完整结果（代码卡片：高亮 / 行数 / 复制 / 超高展开）
 ```
 
 - 几何逐条照抄 DSH：`ui-primitives/src/DisclosureRow.module.css` 的 **24px 行高 /
@@ -1235,6 +1255,11 @@ micromark+mdast 是 **5.19 ms**（12×）；打包后 parser 栈 min+gzip
   `toolCalls` 索引（`toolCallId → {name, args}`，三条路径都会经过它：hydrate / 分页 / 实时）。
   索引断掉时**退到结果首行**并标 `data-summary-source="result"`——绝不编一个命令出来；
 - 失败行取**结果首行**并标红（DSH 的 `errorSummary`）；
+- **bash 的展开正文先显示完整命令**（`features/chat/ToolRow.tsx` 的 `CommandBlock`）：
+  折叠摘要按 DSH 口径只取首行，多行脚本真正跑的是什么只能从展开后的正文看 ——
+  命令原文用 `pre-wrap` 全部显示，复制按钮放在命令块自己的头部（复制命令，不是复制输出；
+  输出卡片仍保留自己的复制）。命令行还没结束时也允许展开：命令在调用参数里，
+  不必等结果（长命令最常见的诉求就是"它到底在跑什么"）；
 - **折叠 = 正文不挂载**（2026-09-24 改为与 DSH 一致）：DSH 的 `DisclosureRow` 就是
   `{open && children}`。本仓此前用 `hidden="until-found"` 把正文留在 DOM 里（想让 Ctrl+F
   搜到折叠内容），那是自己发明的路子，代价是每个折叠行都要渲染一遍长正文；

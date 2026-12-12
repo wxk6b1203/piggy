@@ -13,7 +13,7 @@
  */
 import { useState } from 'react';
 import { useTabMsg, useToolResult } from '@/stores/messages';
-import { diffTotals, editedPathOf, patchOfResult } from '@/lib/diff';
+import { diffTotals, editedPathOf, patchOfResult, writePatchOfCall } from '@/lib/diff';
 import { splitPath, normalizeSeparators } from '@/lib/paths';
 import { Icon } from '@/features/common/Icon';
 import { FileDiff } from './FileDiff';
@@ -37,7 +37,12 @@ export function DiffView({
   const [split, setSplit] = useState(false);
   const [wrap, setWrap] = useState(false);
 
-  const patch = result ? patchOfResult(result.toolName, result.details) : null;
+  const realPatch = result ? patchOfResult(result.toolName, result.details) : null;
+  /* `write` 没有 `details.patch`：用调用参数里的 content 合成"全部新增"的 diff。
+     这不是实际差异（覆写时看不到删除行），下面会明说。 */
+  const writePatch =
+    result && !result.isError ? writePatchOfCall(result.toolName, call?.args) : null;
+  const patch = realPatch ?? writePatch;
 
   if (!patch) {
     return (
@@ -109,6 +114,12 @@ export function DiffView({
         ) : null}
       </div>
       <div className="pg-preview-body pg-diffview-body">
+        {realPatch === null && writePatch !== null ? (
+          <div className="pg-diff-note" data-diff-note="write">
+            这个文件由 write 写入。pi 不提供改动前的版本，下面把写入内容按全部新增显示
+            （新建文件是准确的；覆写文件看不到被删除的行）。
+          </div>
+        ) : null}
         <FileDiff hunks={patch.hunks} split={split} wrap={wrap} />
       </div>
     </div>

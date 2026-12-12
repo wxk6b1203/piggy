@@ -13,6 +13,7 @@
     "test": "vitest run",
     "lint": "eslint src scripts --max-warnings 0",
     "ui:debug": "node scripts/ui-debug.mjs",
+    "ui:issues": "node scripts/ui-issues.mjs",
     "ui:shot": "node scripts/shot.mjs",
     "ui:smoke": "node scripts/verify-m1.mjs",
     "icons:gen": "node scripts/gen-codicons.mjs",

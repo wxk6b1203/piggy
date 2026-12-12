@@ -18,6 +18,8 @@ DSH UI 对齐 + 权限档位 + pi 打包修复 + **子代理双层（M3）** + �
 | `cargo test --features contract` | **16/16 全绿**（**2026-11-07 在 pi 1.5.0 上重跑**；1.4.0 那次是 2026-10-22。含 C12 bridge 数据面 / C13 降级 / C14 两 lane DAG / C15 建 tab 不持锁；C11 未实现、C16 已随预热池删除）；另 IPC 契约 **19** 条（2026-09-23 复核：文件里就是 19 个 `#[test]`，此前这里写的 11 是旧数）：`fs_list_dir` 形状 + 「打开方式」id 数组 / 图标真的是 PNG data URL（**2026-10-09 改口径：macOS 128×128、Windows 32×32**，Windows 那一支此前返回 None，写死 128 会在 Windows 上误报）/ 文件关联 `{id,name,default,icon}` 形状 / 目录也能查关联 / 拒绝面 + **提供商行键集合逐个锁死**、保存返回值与落盘一致、被拒请求一个字节都不写 |
 | `ui:debug --strict` | 零 pageerror / 零 console error / 零布局问题（退出码 0） |
 | `ui:startup` | 全绿，第 4 段覆盖：右栏 Fleet 面板 → A 层启动 3 条 lane（scout/review/build，验证 camelCase 参数名）→ steer 回车清空 → B 层刷新后 PIGGY:1 载荷落到面板（reviewer · correctness）→ **斜杠补全真滚动**（52 行、`scrollHeight 1508 > clientHeight 258`、`scrollTop` 真的变了、滚到底最后一条在可视区内）→ **代码块真高亮**（4 张卡 / diff 1 增 1 删 1 块头带底色 / go 的 token 有 4 种颜色 / 静默失败数 0） |
+| `ui:issues`（2026-12-11） | **三项报障回归**：① 只有 `[思考, 正文]` 的一轮折叠头可点、折叠时思考行不露、展开后回来；② 展开一个折着的回合时 MutationObserver（commit 后、ResizeObserver 前）看不到任何可见行相交（红检实测旧实现 6 行叠在同一 `top`、66px 重叠）；③ `write` 同路径 `+4 -1`（write+edit 累加）、write-only diff 页画出 `+3` 并写明"没有旧内容"；④ 多行命令展开后 3 行全在、独立复制按钮复制出原文。连续 3 轮全绿 |
+| `vitest`（2026-12-11 本轮） | **82 文件 / 826 passed**，exit 0（新增/更新：turn-fold 2 条、tool-row 2 条、diff-view 1 条、changed-files-timing 1 条）。`pnpm typecheck` / `pnpm lint` / `pnpm build` / `perf:lite` 均通过 |
 | `ui:startup` 数字口径（本轮新增） | **百分比不许露出 f64 尾巴**（用户报的 `上下文占用 20.316000000000003%`）：先核对夹具**有复现能力**（mock 的原始 `percent` = `15400/75800×100` 必须 >3 位小数），再断言三处显示——环的短标签 `20%`（DSH 整数口径）、环的 title `上下文占用 20.317%（15.400K / 75.800K）`、右栏「上下文」`20.317%` 且与 `data-ctx-percent` 一致。红检实测：把三处改回 `${pct}%` 时门禁逐条点名（原文就是 `20.316622691292878%`） |
 | `ui:startup` 压缩细节（本轮新增） | **压缩行必须看得见细节**：对话行（分页从会话文件读出来那行）断言此前 token / 保留边界 `firstKeptEntryId` / 涉及文件计数 / 摘要调用用量 / 可展开摘要，并断言分页行里**没有** `systemMessage`；轨迹行断言「已压缩」行**可展开**、点开后有保留边界与摘要全文；实时路径断言 `start`+`entry_appended`+`compaction_end(result)` **只多一行**且带 `estimatedTokensAfter`；失败态断言写「压缩失败：…」+ `data-failed`、中断态断言不再留「正在压缩…」。红检实测：把轨迹行改回不可展开 + 对话行去掉两行细节 → 门禁逐条点名（含「点不开 —— 用户报的就是这条」） |
 | `ui:startup` 工具窄行（本轮新增） | **空间利用率**变成可断言的真几何：行高 ≤26（实测 24）、连续三行 ≤76（实测 72）、标题/摘要逐条核对（`读取 · src/module1.ts`、`运行命令 · pnpm test -- --grep boundary-1`，且 `data-summary-source=args`）、折叠时正文**仍在 DOM 里**且 `display:none`、点开出现代码卡片（182px）再点收起。红检实测：把工具行改回默认展开 / 摘要不读参数 / 折叠时卸载正文 / 去掉 `toolCalls` 索引 → 单测与门禁逐条点名 |
@@ -1849,6 +1851,22 @@ pnpm tauri dev                                  # 真机开发（会自己起 Vi
      跳过/恢复时会产生位置跳变。背景必须不透明。
      判据：**在虚拟化/绝对定位行里看到 sticky 不生效，先查祖先的 transform 与 containment；
      看到"滚动时整段跳"，先查 content-visibility 的 intrinsic size。**
+
+168. **折叠展开的那一帧要自己把 `top` 推开：虚拟化器缓存的是 0 高，ResizeObserver 来不及。**（2026-12-11 用户报"末尾思考没被收进去 + 有概率出现图表重叠"）
+     折叠行在虚拟化器里的尺寸是 0；展开的 commit 里一组行从 0 变成几十像素，React 仍按旧尺寸
+     给它们同一个 `top`。Chrome 通常靠 ResizeObserver 在同一帧补上，慢引擎/滚动后就会看到
+     6 个过程行叠在 `210px`。`Transcript` 在 `useLayoutEffect([plans, tailChanged])` 里
+     量已挂载行、`resizeItem` 写回虚拟化器，并按测量值**自己累加 top** 写 DOM；不能用
+     `getVirtualItems().start`（同一批旧尺寸算出来的）。`ui:issues` 用 MutationObserver
+     （commit 后、RO 前）锁住这一帧，红检实测 66px 重叠。
+     判据：**虚拟化行的高度在 commit 内变了，就必须在 layout effect 里同步重算位置。**
+
+169. **`write` 没有 `details.patch`，但卡片不能因此留白；合成 diff 必须标明口径。**
+     pi 的 `write` 只回一句 `Successfully wrote to …`，宿主也没有工作区快照。旧实现一个数字
+     都不显示，新建文件在「已编辑 N 个文件」卡片上整行空白（用户 2026-12-11 报）。现在
+     `writePatchOfCall` 从调用参数的 `content` 合成"全部新增"，同路径多次调用**累加**行数；
+     覆写文件看不到删除行，`DiffView` 顶部必须写清"pi 不提供改动前的版本"。
+     判据：**拿不到真实 diff 时，可以给"能确定的那一半"，但要在界面上说清少了什么。**
 
 ## 4. 未完成 / 待决策
 

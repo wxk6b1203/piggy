@@ -35,9 +35,14 @@ export interface ChangedFile {
   path: string;
   /** 这条改动的工具调用 id（diff 标签页按它去结果索引里取 patch） */
   callId?: string;
-  /** 加/删行数（`details.patch` 数出来的；没有 patch 就是 null） */
+  /** 加/删行数（`details.patch` 或 `write` 合成 diff；两者都没有就是 null） */
   added?: number | null;
   removed?: number | null;
+  /**
+   * 行数里包含 `write` 的**合成 diff**：pi 不提供写入前的旧内容，这部分只有新增行。
+   * 只用于 tooltip 说明口径，不参与渲染分支（有数字就显示数字）。
+   */
+  synthetic?: boolean;
 }
 
 /** 这张卡片的加删总计。 */
@@ -128,7 +133,9 @@ export function ChangedFiles({
               title={
                 f.added == null && f.removed == null
                   ? `${f.path}\n（这个文件没有差异信息）点击打开文件`
-                  : `${f.path}\n点击打开差异视图`
+                  : f.synthetic
+                    ? `${f.path}\n（write 写入：pi 不提供旧内容，行数只含新增）点击打开写入内容`
+                    : `${f.path}\n点击打开差异视图`
               }
             >
               <FileIcon name={f.path} size={13} />

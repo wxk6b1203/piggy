@@ -18,11 +18,12 @@
  * 折叠时那一块代码卡片（含 shiki 高亮的整棵 DOM）根本不存在 —— 一屏几十个工具结果时
  * 这是实打实的开销差别。
  */
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { DisclosureRow } from '@/features/common/DisclosureRow';
 import { slotKey, useRowFlag, type RowMemory } from '@/lib/rowMemory';
 import { Icon } from '@/features/common/Icon';
-import { diffTotals, patchOfResult } from '@/lib/diff';
+import { diffTotals, patchOfResult, writePatchOfCall } from '@/lib/diff';
+import { copyText } from '@/lib/clipboard';
 import { CodeBlock } from './CodeBlock';
 import { DiffBlock } from './DiffBlock';
 import { inferToolLang } from './highlight';
@@ -66,8 +67,18 @@ export function ToolRow({
   const { lang } = inferToolLang(toolName, text);
   /* 文件改动（`edit`…）的**实际** diff：从结果的 `details.patch` 解析
      （pi 自己算好的那份，不是拿调用参数猜的）。没有 patch 的工具 → null → 走原来的代码块。 */
-  const patch = useMemo(() => patchOfResult(toolName ?? '', details), [toolName, details]);
+  const realPatch = useMemo(() => patchOfResult(toolName ?? '', details), [toolName, details]);
+  /* `write` 的 details 是 undefined（pi 不给旧内容），但卡片/工具行仍要显示它写了多少行：
+     结果落地且没失败时，从调用参数的 content 合成"全部新增"的 patch。 */
+  const writePatch = useMemo(
+    () => (text !== '' && !isError ? writePatchOfCall(toolName, args) : null),
+    [toolName, args, text, isError],
+  );
+  const patch = realPatch ?? writePatch;
   const changed = useMemo(() => (patch ? diffTotals(patch.hunks) : null), [patch]);
+  /* bash / powershell 的**完整命令**：摘要只取首行（DSH 口径），多行脚本真正跑的是什么
+     只能从展开后的正文看。把命令原文放在输出卡片上方，并给一个独立的复制入口。 */
+  const command = model.variant === 'bash' && typeof args?.command === 'string' ? args.command : '';
 
   return (
     <div
@@ -84,8 +95,9 @@ export function ToolRow({
         title={model.title}
         running={running}
         open={open}
-        /* 结果还没到就没有正文可展开（流式中的工具行只有"标题 + 参数摘要"） */
-        expandable={text !== ''}
+        /* 结果还没到就没有正文可展开——除了 bash：命令本身在调用参数里，跑到一半也能
+           展开看完整脚本并复制（长命令最常见的诉求就是"它到底在跑什么"）。 */
+        expandable={text !== '' || command.trim() !== ''}
         onToggle={() => setOpen((v) => !v)}
         keepContentWhenOpen
         rowClassName="pg-trow-head"
@@ -98,7 +110,7 @@ export function ToolRow({
                 <span
                   className="pg-trow-summary"
                   data-summary-source={model.summaryFromResult ? 'result' : 'args'}
-                  title={model.summary}
+                  title={command || model.summary}
                 >
                   {model.summary}
                 </span>
@@ -115,10 +127,12 @@ export function ToolRow({
           </>
         }
       >
-        {/* 正文：文件改动给 **diff**（DSH 的 `diffBody` 分支），其余照旧是那块代码卡片 */}
+        {/* 正文：bash 先给**完整命令**（多行脚本不再只剩首行，且有独立复制），
+            文件改动给 **diff**（DSH 的 `diffBody` 分支），其余照旧是那块代码卡片。 */}
+        {command.trim() !== '' ? <CommandBlock command={command} /> : null}
         {patch ? (
           <DiffBlock patch={patch} />
-        ) : (
+        ) : text !== '' ? (
           <CodeBlock
             code={text}
             lang={lang}
@@ -126,8 +140,42 @@ export function ToolRow({
             collapsible
             memoryKey={slotKey(memory, 'tool:body')}
           />
-        )}
+        ) : null}
       </DisclosureRow>
+    </div>
+  );
+}
+
+/**
+ * 展开后的完整命令（bash / powershell）。
+ *
+ * 摘要行按 DSH 口径只占一行，多行脚本会被 `firstLine` 截掉后半段；这里把调用参数里的
+ * `command` 原文整段显示出来，并把复制按钮放在这个块自己的头部 —— 复制的是**命令**，
+ * 不是下面的输出（输出卡片有它自己的复制按钮）。
+ */
+function CommandBlock({ command }: { command: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="pg-commandblock" data-command-block>
+      <div className="pg-commandblock-bar">
+        <span className="pg-commandblock-title">命令</span>
+        <button
+          type="button"
+          className="pg-commandblock-btn"
+          title={copied ? '已复制' : '复制完整命令'}
+          aria-label="复制完整命令"
+          onClick={() => {
+            void copyText(command).then((ok) => {
+              if (!ok) return;
+              setCopied(true);
+              window.setTimeout(() => setCopied(false), 1200);
+            });
+          }}
+        >
+          <Icon name={copied ? 'check' : 'copy'} size={14} />
+        </button>
+      </div>
+      <pre className="pg-commandblock-pre">{command}</pre>
     </div>
   );
 }

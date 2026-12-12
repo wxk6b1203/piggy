@@ -725,9 +725,15 @@ DSH 里这是**回合尾部的卡片**，属于独立包 `ui-deliverables`（不
 > Piggy 没有右侧预览面板，两个热区各开一个**标签页**，并且**分工**：
 > **头部 → 打开文件**（`openPreviewTab`，看"现在长什么样"）、
 > **底下那一行 → 打开 diff**（`openDiffTab`，看"改了什么"）。
-> 行上没有差异信息时（`write` 覆盖写、拿不到 patch）退回文件预览 —— 点下去总有东西出来，
-> 不弹一个"没有差异"的空视图。头部提示语相应改成「打开文件」，两个热区都有
-> `aria-label` 说明它开什么（`features/chat/ChangedFiles.tsx`）。
+> 行上没有差异信息时退回文件预览 —— 点下去总有东西出来，不弹一个"没有差异"的空视图。
+> 头部提示语相应改成「打开文件」，两个热区都有 `aria-label` 说明它开什么
+> （`features/chat/ChangedFiles.tsx`）。
+
+> **Piggy 的 diff 数据（2026-12-11 用户报"总结卡片有一部分的 diff 没有显示"）**：
+> `edit` 用 pi 的 `details.patch`；`write` 没有 `details`，由 `writePatchOfCall` 从调用参数
+> 的 `content` 合成"全部新增"的 diff（新建文件准确；覆写文件看不到删除行，`DiffView`
+> 顶部会明说）。同一路径多次调用按行数**累加**，打开差异时优先真实 patch。
+> 这样卡片上每个改过的文件都有 `+N -M`，不再出现整行空白。
 
 > **Piggy 的出现时机（2026-12-10 用户报）**：卡片只属于**已经结束的回合**，判据是
 > `TurnFold.closed`（段内没有流式行、不在等提问回答），**不是**全局 `streaming`。

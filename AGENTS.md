@@ -49,7 +49,7 @@ both CI static gates, single-test commands.
 | Format Rust (rustfmt, 120 cols) | `pnpm fmt`; CI also runs `cargo fmt --check` |
 | Rebuild the bridge artifact after editing `packages/piggy-bridge` | `pnpm build:bridge` |
 | CI static gates | `node apps/desktop/scripts/check-pi-pin.mjs`, `node apps/desktop/scripts/vendor-plugin.mjs --check` |
-| Browser gates (need `pnpm dev` running + Chrome) | `pnpm --filter @piggy/desktop ui:startup`, `pnpm --filter @piggy/desktop ui:debug -- --strict` |
+| Browser gates (need `pnpm dev` running + Chrome) | `pnpm --filter @piggy/desktop ui:startup`, `pnpm --filter @piggy/desktop ui:issues`, `pnpm --filter @piggy/desktop ui:debug -- --strict` |
 | Perf smoke (S1/S3, budget-asserting) | `pnpm --filter @piggy/desktop perf:lite` (`perf` = full S1–S6) |
 | Contract tests against real pi (C1–C15, burns tokens) | `pnpm test:contract` — needs pi on `PATH` and a configured provider |
 
@@ -122,7 +122,7 @@ Boundaries that matter:
    deep `monaco-editor/esm/vs/...` imports break the Vite optimization.
 9. **`tauri::Builder::setup` overwrites rather than appends** — all startup wiring must live in one closure;
    a second `.setup()` silently discards the first (tray, pi wiring, guards, watchers have been lost this way).
-10. **UI gates are local-only**: `ui:startup` / `ui:debug --strict` need Chrome plus a running `pnpm dev`
+10. **UI gates are local-only**: `ui:startup` / `ui:issues` / `ui:debug --strict` need Chrome plus a running `pnpm dev`
     on :5195, and are not in CI. CI runs: frontend (typecheck, lint, vendor + pi-pin checks, tests, build),
     rust (`fmt --check`, `clippy --all-targets -- -D warnings`, `cargo test --lib --tests`), contract, perf-lite.
 11. **Test teardown guard (2026-10-24)**: React 19's scheduler `setImmediate` could run after jsdom teardown

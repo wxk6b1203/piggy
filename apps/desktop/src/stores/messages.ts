@@ -30,7 +30,7 @@ import { textOfContent } from '@/lib/messageText';
 import { immer } from 'zustand/middleware/immer';
 import { enableMapSet } from 'immer';
 import type { AgentMessage, Frame } from '@piggy/pi-protocol';
-import { diffTotals, patchOfResult } from '@/lib/diff';
+import { diffTotals, patchOfResult, writePatchOfCall } from '@/lib/diff';
 import type { OutlineTurn } from '@/features/chat/turnRailItems';
 
 // keys 去重集合用 Set 存放（05 §4.4），immer 需启用 MapSet 插件
@@ -903,12 +903,24 @@ export function useTabMsg<T>(tabId: string | null, sel: (t: TabMessages) => T): 
  * 每个助手行每帧重渲染）。所以在**提交**时算一次，按 `commitSeq` 当依赖
  * （与 `todoBaselines` 同一套口径）。
  */
-export function changedStatsOf(tabId: string): Record<string, { added: number; removed: number }> {
-  const out: Record<string, { added: number; removed: number }> = {};
+export function changedStatsOf(
+  tabId: string,
+): Record<string, { added: number; removed: number; synthetic?: boolean }> {
+  const out: Record<string, { added: number; removed: number; synthetic?: boolean }> = {};
   const tab = useMessages.getState().tabs[tabId];
   if (!tab) return out;
   for (const [callId, result] of Object.entries(tab.toolResults)) {
-    if (result.changed) out[callId] = result.changed;
+    if (result.changed) {
+      out[callId] = result.changed;
+      continue;
+    }
+    /* `write` 的结果没有 `details.patch`（pi 只给一句 Successfully wrote to …）。
+       卡片与 tool 行仍要显示它写了多少行：从调用参数的 `content` 合成一份
+       "全部新增"的 patch。失败的写入不算（磁盘上可能什么都没变）。 */
+    if (result.isError) continue;
+    const call = tab.toolCalls[callId];
+    const patch = writePatchOfCall(call?.name, call?.args);
+    if (patch) out[callId] = { ...diffTotals(patch.hunks), synthetic: true };
   }
   return out;
 }

@@ -49,6 +49,20 @@ const editRow = (callId: string, path: string, ts: number) => ({
   content: [{ type: 'toolCall', id: callId, name: 'edit', arguments: { path, edits: [] } }],
   timestamp: ts,
 });
+/** 一条 `write` 调用：pi 的结果没有 details.patch，卡片靠 content 合成"全部新增"。 */
+const writeRow = (callId: string, path: string, content: string, ts: number) => ({
+  role: 'assistant',
+  content: [{ type: 'toolCall', id: callId, name: 'write', arguments: { path, content } }],
+  timestamp: ts,
+});
+const writeResult = (callId: string, path: string, ts: number) => ({
+  role: 'toolResult',
+  toolCallId: callId,
+  toolName: 'write',
+  content: [{ type: 'text', text: `Successfully wrote to ${path}` }],
+  isError: false,
+  timestamp: ts,
+});
 const answer = (text: string, ts: number) => ({
   role: 'assistant',
   content: [{ type: 'text', text }],
@@ -110,6 +124,22 @@ describe('「已编辑 N 个文件」卡片的出现时机', () => {
     /* live 行自己的工具行里会出现 `src/b.ts`（那是过程，不是卡片）：
        这条断言只看卡片内部，确认正在跑的那一轮的文件没有被提前收进回合尾。 */
     expect(cards()[0]!.textContent, '正在跑的那一轮的文件不该提前出现在卡片里').not.toContain('src/b.ts');
+  });
+
+  it('write 没有 details.patch 也显示写入行数（用户报的"总结卡片 diff 没显示"）', async () => {
+    await mount(
+      [
+        question('生成 DTO', 1),
+        writeRow('w1', 'src/dto/AsyncTaskDTO.java', 'class A {\n  int x;\n}\n', 2),
+        writeResult('w1', 'src/dto/AsyncTaskDTO.java', 3),
+        answer('生成好了', 4),
+      ],
+      false,
+    );
+    expect(cards()).toHaveLength(1);
+    expect(cards()[0]!.textContent).toContain('src/dto/AsyncTaskDTO.java');
+    expect(cards()[0]!.textContent, 'write 的写入行数没进卡片').toContain('+3');
+    expect(cards()[0]!.querySelector('.pg-cf-row')!.getAttribute('title')).toContain('write 写入');
   });
 
   it('整轮结束（streaming=false）后卡片出现', async () => {

@@ -20,8 +20,12 @@
  * 它把那份叫 *intended* diff）。所以本仓统一从 `details.patch` 解析，
  * 行内块与标签页两个视图共用同一份 hunk（`parseUnifiedPatch`）。
  *
- * 没有 patch 的工具（pi 的 `write` 结果 `details` 是 `undefined`）**不显示 diff**：
- * 覆盖写看不出"原先是什么"，硬凑一份"全部新增"会骗人。
+ * 没有 patch 的工具（pi 的 `write` 结果 `details` 是 `undefined`）**不能假装有真实 diff**：
+ * 覆盖写看不出"原先是什么"，硬凑一份"全部新增"当真实 diff 会骗人。但也不能像旧版那样
+ * 一个数字都不给（用户 2026-12-11 报："总结卡片有一部分的 diff 没有显示"——新建文件
+ * 全是 `write`，卡片上整行空白）。所以 `write` 走**合成 patch**（`writePatchOfCall`）：
+ * 把写入内容按全部新增显示，并在差异页与 tooltip 里说清"没有旧内容、这里只是写入了什么"。
+ * 新建文件这是准确的；覆写文件只少了删除行，不会把删除显示成新增。
  */
 import type { ContentBlock } from '@piggy/pi-protocol';
 
@@ -268,6 +272,46 @@ export function patchOfResult(toolName: string, details: unknown): ParsedPatch |
  */
 export const EDIT_TOOLS = new Set(['edit', 'write', 'multi_edit', 'apply_patch', 'create', 'notebook_edit']);
 
+/**
+ * `write` 调用能拿到的**最大**合成 diff 行数。
+ *
+ * pi 的 `write` 结果 `details` 是 `undefined`，Piggy 没有工作区快照，读不到写入前的
+ * 旧内容；能确定拿到的只有"写进去的这份内容"。所以为它合成一份"全部新增"的 patch，
+ * 至少让新建文件在卡片上显示 `+N`、能打开一个像样的差异页。超过这个行数就不合成：
+ * 把几十万行内容拆成数组只为画 9 行，代价不成比例（卡片上会老实地没有数字）。
+ */
+export const WRITE_PATCH_MAX_LINES = 20_000;
+
+/**
+ * 从 `write` 的**调用参数**合成一份 patch：内容全部按新增行算。
+ *
+ * ⚠️ 这不是"实际 diff"：`write` 覆写一个已存在的文件时，旧内容不在 pi 的结果里，
+ * 所以 `-N` 无法得知。界面上必须说明这一点（`DiffView` 的「写入内容」提示），
+ * 绝不能把它冒充成 `edit` 那种带删除行的真实 diff。
+ *
+ * @param toolName - 调用名（只认 `write`）
+ * @param args - 调用参数（pi：`{ path, content }`）
+ * @returns 合成的 patch，或 null（不是 write / 没内容 / 超出上限）
+ */
+export function writePatchOfCall(
+  toolName: string | undefined,
+  args: Record<string, unknown> | undefined,
+): ParsedPatch | null {
+  if ((toolName ?? '').toLowerCase() !== 'write' || !args) return null;
+  const path = editedPathOf(args);
+  const content = args.content;
+  if (!path || typeof content !== 'string' || content === '') return null;
+  // 末尾换行是终止符，不是多出来的一行（与 `createTwoFilesPatch` 的 hunk 计数一致）。
+  const body = content.endsWith('\n') ? content.slice(0, -1) : content;
+  if (body === '') return null;
+  const lines = body.split('\n').map((line) => `+${line.replace(/\r$/, '')}`);
+  if (lines.length > WRITE_PATCH_MAX_LINES) return null;
+  return {
+    path,
+    hunks: [{ oldStart: 0, oldLines: 0, newStart: 1, newLines: lines.length, lines }],
+  };
+}
+
 /** 从调用参数里取被改动的文件路径（各家的键名都认一遍）。 */
 export function editedPathOf(args: unknown): string | null {
   if (!args || typeof args !== 'object') return null;
@@ -279,17 +323,19 @@ export function editedPathOf(args: unknown): string | null {
   return null;
 }
 
-/** 助手消息里被改动的那些调用（`toolCall` 块 → `{path, callId}`，按出现顺序去重）。 */
-export function editedCallsOf(blocks: readonly ContentBlock[]): Array<{ path: string; callId: string }> {
-  const seen = new Set<string>();
-  const out: Array<{ path: string; callId: string }> = [];
+/** 助手消息里被改动的那些调用（`toolCall` 块 → `{path, callId, name}`，按出现顺序）。 */
+export function editedCallsOf(
+  blocks: readonly ContentBlock[],
+): Array<{ path: string; callId: string; name: string }> {
+  /* 不再按路径去重：同一个文件在同一轮里被 `write` 后又 `edit` 时，两张 patch
+     都要进卡片的总计。去重放在 `Transcript` 按路径聚合那一步（顺序仍按第一次出现）。 */
+  const out: Array<{ path: string; callId: string; name: string }> = [];
   for (const block of blocks) {
     const b = block as { type?: string; name?: string; id?: string; arguments?: unknown };
     if (b.type !== 'toolCall' || !b.name || !EDIT_TOOLS.has(b.name) || !b.id) continue;
     const path = editedPathOf(b.arguments);
-    if (!path || seen.has(path)) continue;
-    seen.add(path);
-    out.push({ path, callId: b.id });
+    if (!path) continue;
+    out.push({ path, callId: b.id, name: b.name });
   }
   return out;
 }

@@ -115,6 +115,7 @@ export function MessageView({
   tabId,
   detail = 'standard',
   memory,
+  hideReasoning = false,
 }: {
   view: MessageViewRow;
   /** 该行的工具调用参数（`toolCalls[toolCallId]`，见 stores/messages.ts） */
@@ -136,6 +137,11 @@ export function MessageView({
    * （见 `lib/rowMemory`；没有它 —— 轨迹视图那种孤立渲染 —— 退化为组件内 state）。
    */
   memory?: RowMemory | undefined;
+  /**
+   * 这一行是**最终回答**，但所属回合的过程正折着：只藏思考块、正文照常显示
+   * （DSH `AssistantNodeView.reasoningHidden`）。回合展开时由调用方传 false。
+   */
+  hideReasoning?: boolean | undefined;
 }) {
   const todoOn = useTodoSupported();
   /* 分页窗口从半途开始时，本轮之前的清单**不在窗口里** —— TodoRow 要据此说
@@ -167,15 +173,17 @@ export function MessageView({
       <div className="pg-message pg-assistant" data-streaming={view.live ? '' : undefined}>
         <div className="pg-assistant-body">
           {blocks.map((b, i) => (
-            <Block
-              key={i}
-              index={i}
-              block={b}
-              tabId={tabId}
-              baselines={baselines}
-              detail={detail}
-              memory={memory}
-            />
+            hideReasoning && b.kind === 'thinking' ? null : (
+              <Block
+                key={i}
+                index={i}
+                block={b}
+                tabId={tabId}
+                baselines={baselines}
+                detail={detail}
+                memory={memory}
+              />
+            )
           ))}
         </div>
         {/* 失败/中断回合：pi 用普通 assistant 消息表达（content 为空 + stopReason/errorMessage）。

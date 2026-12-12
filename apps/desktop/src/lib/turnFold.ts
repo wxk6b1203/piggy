@@ -17,12 +17,17 @@
  * |---|---|---|
  * | **打开输入** | 第一条 user 行 | 永不折（它是这一轮的问句） |
  * | **过程** | 思考/工具/中间助手消息（带工具调用、或不是最后一条回答的助手行） | 折进那一行 |
- * | **最终回答** | 段内**最后一条**有可见正文、且不带工具调用的助手行 | 永不折 |
+ * | **最终回答** | 段内**最后一条**有可见正文、且不带工具调用的助手行 | 行不折；行内思考算过程 |
  *
- * 不折的三种情况（DSH 的 `turnProcessAlwaysOpen` 同义）：
+ * 最后一行经常是 `[思考, 正文]` 一条消息：正文必须留着，思考却属于过程。DSH 的处理是
+ * `inlineReasoning` —— 折叠时**只藏最终回答里的思考块**，正文照常显示
+ * （`AssistantNodeView` 的 `reasoningHidden`）。本仓同样按这个口径：`foldable` 把
+ * "最终回答自带思考"也算作有过程，`Transcript` 只在折叠态给那一行传 `hideReasoning`。
+ *
+ * 不折的情况（DSH 的 `turnProcessAlwaysOpen` 同义）：
  *   1. **正在跑的那一轮**（段内有 `live` 行）—— 用户正看着它长；
  *   2. **中止 / 失败**的回合 —— 过程是排查现场，折起来等于藏证据；
- *   3. 段内**没有过程**（只有一问一答）—— 没有可折的东西，连标题都不画；
+ *   3. 段内**没有过程**（只有一问一答、回答里也没有思考）—— 没有可折的东西；
  *   4. 段内挂着**还没回答的提问卡**（`pendingQuestion`）—— pi 正阻塞在工具调用里，
  *      既没有流式行也没有 `streaming`，按 ①② 判会误当成"已结束"，于是把用户要回答的卡
  *      一起折起来（截图实测抓到）。"等回答"与"正在跑"同样不许折。
@@ -57,6 +62,15 @@ export interface FoldRowInput {
   hasToolCall: boolean;
   /** 助手行里有没有可见正文（text 块非空） */
   hasText: boolean;
+  /**
+   * 助手行里有没有非空思考块。
+   *
+   * 最终回答那一行经常是 `[思考, 正文]`：整行不能折（正文要留着），但它的思考
+   * 属于这一轮的过程。DSH 把这种情况叫 `inlineReasoning`：折叠时只藏思考、
+   * 正文照常显示（`AssistantNodeView` 的 `reasoningHidden`）。判据必须是"这一行
+   * 自己带的思考"，不能靠行位置——pi 完全可以把过程思考与最终回答合在同一条消息里。
+   */
+  hasThinking: boolean;
   /** 时间戳（算"用时"用；缺省 null） */
   timestamp: number | null;
   /**
@@ -95,8 +109,13 @@ export interface TurnFold {
    * 没结束的回合过程全展开、不画折叠行 —— 用户正看着它长。
    */
   closed: boolean;
-  /** 可折吗（结束 + 有过程 + 状态正常） */
+  /** 这一轮有没有可折的过程（过程行，或最终回答自带的思考） */
   foldable: boolean;
+  /**
+   * 最终回答那一行里带着思考。折叠时**只藏思考**，回答正文仍然显示
+   * （DSH `turnProcess.spec.inlineReasoning` 的同义字段）。
+   */
+  inlineReasoning: boolean;
   /**
    * 画不画那一行标题（DSH：`A Turn control exists, but there is no process content |
    * Retain its title, without a collapse action` —— 标题还兼着"这一轮到此结束"的作用）。
@@ -128,14 +147,23 @@ export function foldRowInput(
   const blocks = Array.isArray(m.content) ? m.content : [];
   let hasToolCall = false;
   let hasText = false;
+  let hasThinking = false;
   let pendingQuestion = false;
   for (const b of blocks) {
-    const blk = b as { type?: string; text?: unknown; id?: unknown };
+    const blk = b as { type?: string; text?: unknown; thinking?: unknown; id?: unknown };
     if (blk?.type === 'toolCall') {
       hasToolCall = true;
       if (blk.id !== undefined && pendingQuestions?.has(String(blk.id)) === true) pendingQuestion = true;
     } else if (blk?.type === 'text' && typeof blk.text === 'string' && blk.text.trim() !== '') {
       hasText = true;
+    } else if (
+      blk?.type === 'thinking'
+      && typeof blk.thinking === 'string'
+      && blk.thinking.trim() !== ''
+    ) {
+      // pi 的思考块字段叫 `thinking`（不是 `text`）。空思考不算"有内容"，否则
+      // 一条只有空思考的回答行会凭空长出一个可折叠标题。
+      hasThinking = true;
     }
   }
   const aborted = m.stopReason === 'aborted';
@@ -148,6 +176,7 @@ export function foldRowInput(
     failure: row.interrupted ? 'aborted' : aborted ? 'aborted' : errored ? 'error' : null,
     hasToolCall,
     hasText,
+    hasThinking,
     timestamp: typeof m.timestamp === 'number' ? m.timestamp : null,
     ...(pendingQuestion ? { pendingQuestion: true } : {}),
   };
@@ -211,6 +240,9 @@ function foldSegment(
   let running = false;
   let waiting = false;
   let failure: 'error' | 'aborted' | null = null;
+  /* 最终回答自带思考 = 它也是这一轮的过程内容（DSH 的 inlineReasoning）。
+     这一行本身不能折（正文要留），折叠时只把它的思考块藏起来。 */
+  const inlineReasoning = answerIndex !== null && rows[answerIndex]!.hasThinking;
   for (let i = start + 1; i <= end; i += 1) {
     const r = rows[i]!;
     if (r.live) running = true;
@@ -235,10 +267,11 @@ function foldSegment(
      （用户刚发出去、第一个 token 还没到，那一段只有一条 user 行）。 */
   const last = end === rows.length - 1;
   const closed = !running && !waiting && !(last && streaming);
+  const hasProcess = processIndexes.length > 0 || inlineReasoning;
   let reason: TurnFold['reason'] = null;
   if (waiting) reason = 'pending-question';
   else if (!closed) reason = 'running';
-  else if (processIndexes.length === 0) reason = 'no-process';
+  else if (!hasProcess) reason = 'no-process';
   else if (failure !== null) reason = 'settled-failure';
   return {
     turn,
@@ -250,8 +283,9 @@ function foldSegment(
     durationMs,
     headIndex,
     closed,
-    foldable: closed && processIndexes.length > 0 && failure === null,
-    showHeader: closed && (processIndexes.length > 0 || answerIndex !== null),
+    foldable: closed && hasProcess && failure === null,
+    inlineReasoning,
+    showHeader: closed && (hasProcess || answerIndex !== null),
     reason,
   };
 }

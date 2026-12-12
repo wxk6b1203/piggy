@@ -63,12 +63,12 @@ const rows = (sel: string) => Array.from(domContainer().querySelectorAll(sel));
 const text = (el: Element | null | undefined) => (el?.textContent ?? '').replace(/\s+/g, ' ').trim();
 
 const user = (id: string, ts: number): FoldRowInput => ({
-  id, role: 'user', live: false, interrupted: false, failure: null, hasToolCall: false, hasText: true, timestamp: ts,
+  id, role: 'user', live: false, interrupted: false, failure: null, hasToolCall: false, hasText: true, hasThinking: false, timestamp: ts,
 });
 const assistant = (
   id: string,
   ts: number,
-  o: { text?: boolean; tool?: boolean; failure?: 'error' | 'aborted' | null; live?: boolean } = {},
+  o: { text?: boolean; tool?: boolean; thinking?: boolean; failure?: 'error' | 'aborted' | null; live?: boolean } = {},
 ): FoldRowInput => ({
   id,
   role: 'assistant',
@@ -77,10 +77,11 @@ const assistant = (
   failure: o.failure ?? null,
   hasToolCall: o.tool ?? false,
   hasText: o.text ?? true,
+  hasThinking: o.thinking ?? false,
   timestamp: ts,
 });
 const tool = (id: string, ts: number): FoldRowInput => ({
-  id, role: 'toolResult', live: false, interrupted: false, failure: null, hasToolCall: false, hasText: true, timestamp: ts,
+  id, role: 'toolResult', live: false, interrupted: false, failure: null, hasToolCall: false, hasText: true, hasThinking: false, timestamp: ts,
 });
 
 beforeEach(() => {
@@ -122,6 +123,21 @@ describe('turnFolds（纯函数）', () => {
     expect(folds[1]!.foldable).toBe(false);
     expect(folds[1]!.reason).toBe('no-process');
     expect(folds[1]!.showHeader).toBe(true);
+  });
+
+  it('最终回答自带的思考也算过程：只有 [思考, 正文] 的一轮也可折', () => {
+    const rowsIn: FoldRowInput[] = [user('u1', 1000), assistant('a1', 2000, { thinking: true })];
+    const fold = turnFolds(rowsIn)[0]!;
+    expect(fold.processIndexes, '最终回答本身不能进过程（正文要留着）').toEqual([]);
+    expect(fold.answerIndex).toBe(1);
+    expect(fold.inlineReasoning, 'inlineReasoning 没认出来').toBe(true);
+    expect(fold.foldable, '最终回答带思考却没有可折的东西').toBe(true);
+    expect(fold.headIndex, '折叠头要画在回答行上方').toBe(1);
+    expect(fold.reason).toBeNull();
+
+    // 回答里没有思考 → 仍然不可折（一问一答不该凭空长一个折叠头）
+    expect(turnFolds([user('u1', 0), assistant('a1', 10)])[0]!.foldable).toBe(false);
+    expect(turnFolds([user('u1', 0), assistant('a1', 10)])[0]!.inlineReasoning).toBe(false);
   });
 
   it('正在跑的那一轮不折（最后一段 + streaming）', () => {
@@ -215,6 +231,7 @@ describe('turnFolds（纯函数）', () => {
     expect(input.live).toBe(true);
     expect(input.hasToolCall).toBe(true);
     expect(input.hasText).toBe(false);
+    expect(input.hasThinking).toBe(true);
     expect(input.timestamp).toBe(42);
     expect(input.failure).toBeNull();
   });
@@ -270,6 +287,35 @@ describe('渲染：折成一行、点开、档位与手动选择', () => {
     expect(rows('[data-thinking-row]'), '展开后思考行没回来').toHaveLength(1);
     expect(rows('[data-tool-row]'), '展开后工具行没回来').toHaveLength(1);
     expect(text(fold()[0]), '展开后标题行应当还在（它兼作这一轮的分隔）').toContain('已完成工作');
+  });
+
+  it('最终回答里的思考：折叠时藏起，展开后回来（桌面截图里的“末尾思考没被收进去”）', async () => {
+    await mount([
+      { role: 'user', content: [{ type: 'text', text: '扫一遍实体' }], timestamp: 1000 },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: '先查一下 @TableName 的分布' },
+          { type: 'text', text: '扫描完成。检查了全部 78 个数据库实体。' },
+        ],
+        timestamp: 2000,
+      },
+    ] as never[]);
+    const fold = () => rows('[data-turn-fold]')[0]!;
+    expect(fold(), '只有思考+正文的一轮没有折叠头').toBeTruthy();
+    expect(
+      (fold().querySelector('.pg-turnfold-head') as HTMLButtonElement).disabled,
+      '折叠头不可点：这一轮的思考没被算成过程',
+    ).toBe(false);
+    expect(rows('[data-thinking-row]'), '折叠时最终回答里的思考还露在外面').toHaveLength(0);
+    expect(text(domContainer()), '折叠时正文被一起藏掉了').toContain('扫描完成');
+
+    await act(async () => {
+      (fold().querySelector('.pg-turnfold-head') as HTMLElement).click();
+    });
+    await flush();
+    expect(rows('[data-thinking-row]'), '展开后回答里的思考没回来').toHaveLength(1);
+    expect(text(domContainer())).toContain('先查一下 @TableName 的分布');
   });
 
   it('简洁档：不带耗时、落定的思考摘要隐藏；完全展开档：连标题行都不画', async () => {

@@ -19,6 +19,7 @@ import {
   parseUnifiedPatch,
   patchOfResult,
   splitRows,
+  writePatchOfCall,
 } from '@/lib/diff';
 import { DiffBlock } from '@/features/chat/DiffBlock';
 import { FileDiff } from '@/features/preview/FileDiff';
@@ -71,6 +72,22 @@ describe('parseUnifiedPatch', () => {
   it('没有 hunk 的 patch → null（不画空框）', () => {
     expect(parseUnifiedPatch('--- a\n+++ a\n')).toBeNull();
     expect(parseUnifiedPatch('')).toBeNull();
+  });
+
+  it('write 的合成 patch：写入内容全按新增，末尾换行不多算一行', () => {
+    const parsed = writePatchOfCall('write', { path: 'src/new.ts', content: 'line 1\nline 2\n' })!;
+    expect(parsed.path).toBe('src/new.ts');
+    expect(parsed.hunks).toHaveLength(1);
+    expect(diffTotals(parsed.hunks)).toEqual({ added: 2, removed: 0 });
+    expect(diffBlockRows(parsed).slice(0, 2)).toEqual([
+      { kind: 'path', text: 'src/new.ts' },
+      { kind: 'add', text: 'line 1' },
+    ]);
+    // 不是 write / 没有内容 / 只有结尾换行 → 不合成
+    expect(writePatchOfCall('edit', { path: 'a', content: 'x' })).toBeNull();
+    expect(writePatchOfCall('write', { path: 'a' })).toBeNull();
+    expect(writePatchOfCall('write', { path: 'a', content: '' })).toBeNull();
+    expect(writePatchOfCall('write', { path: 'a', content: '\n' })).toBeNull();
   });
 
   it('patchOfResult 只认会改文件的工具，且 details 形状不可信', () => {
