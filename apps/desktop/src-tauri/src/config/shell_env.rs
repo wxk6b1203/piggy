@@ -1,4 +1,4 @@
-//! 启动时把**登录 shell 的 `PATH`** 补进进程环境（docs/17 §2.1）。
+//! 启动时把**登录 shell 的 `PATH`** 补进进程环境（docs/17 §2.1b）。
 //!
 //! ## 为什么必须有这一层（2026-10-14 用户报障：「pi --version 失败: node: not found」）
 //!
@@ -178,7 +178,7 @@ fn login_shell(var: &dyn Fn(&str) -> Option<String>) -> Result<std::path::PathBu
 ///
 /// 只认哨兵行**之后**的 `KEY=VALUE`；之前的一切（横幅、警告）全部忽略。
 ///
-/// ⚠️ `-i` 不能省（docs/17 §2.1）：macOS 上 `zsh -lc` 只读 `.zshenv` + `.zprofile`，
+/// ⚠️ `-i` 不能省（docs/17 §2.1b）：macOS 上 `zsh -lc` 只读 `.zshenv` + `.zprofile`，
 /// 而 nvm 之类的 PATH 注入通常写在 `.zshrc`（只对交互式 shell 生效）。
 /// `login_shell_path_makes_a_node_shim_runnable` 就是这条的守卫 ——
 /// 把 `-ilc` 改回 `-lc`，它必须变红。

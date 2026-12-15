@@ -24,7 +24,7 @@ flowchart TB
         EVT[events/ 前端事件总线]
     end
 
-    subgraph PiProc["pi 进程层（Node，每标签页 0..1 个）"]
+    subgraph PiProc["pi 进程层（每标签页 0..1 个）"]
         W1["worker A<br/>pi --mode rpc<br/>cwd=项目X"]
         W2["worker B<br/>pi --mode rpc<br/>cwd=项目Y"]
         W3["worker C（Fleet 子代理）"]
@@ -44,7 +44,7 @@ flowchart TB
 要点：
 
 - **pi 进程不常驻**：按需 spawn、空闲回收（05 §4），一个标签页最多一个 worker；
-- **会话列表不依赖进程**：Rust 直接扫描会话文件目录 + 解析每文件首行 SessionHeader（02 §6.3），冷启动零 pi 进程；
+- **会话列表不依赖进程**：Rust 直接扫描会话文件目录 + 解析每文件首行 SessionHeader（02 §6.2），冷启动零 pi 进程；
 - **配置即文件**：Provider/模型/设置全部落在 pi 的标准文件上，GUI 只是这些文件的一个受控编辑器（00 G7 双向互通的根基）。
 
 ## 2. 进程模型
@@ -55,7 +55,7 @@ flowchart TB
 |------|------|----------|------|
 | Piggy 主进程（Rust） | 1 | 应用全程 | 窗口、IPC、进程监督、配置、舰队、托盘、全局快捷键 |
 | WebView 渲染进程 | 1 | 应用全程 | React UI（系统 WebView，GPU 合成） |
-| pi 会话工作进程 | 0..N（默认上限 8，可配） | 按需 spawn → 空闲 10min 回收 → 需要时复活 | 单个会话的全部 agent 工作 |
+| pi 会话工作进程 | 0..N（默认上限 8，可配） | 按需 spawn → 空闲回收（sleep）→ 需要时复活 | 单个会话的全部 agent 工作 |
 
 ### 2.2 会话工作进程绑定规则
 
@@ -70,19 +70,17 @@ flowchart TB
 stateDiagram-v2
     [*] --> Spawning: 用户打开 tab / 首次交互
     Spawning --> Ready: stdout 就绪 + get_state 成功
-    Spawning --> Failed: spawn 失败/版本不符
+    Spawning --> Crashed: spawn 失败 / 握手失败
     Ready --> Busy: prompt/steer/bash/compact
     Busy --> Ready: agent_settled
-    Ready --> Recycled: 空闲超时（默认 10min，可配）
-    Recycled --> Spawning: 再次交互（switch_session 复活）
+    Ready --> Stopped: 空闲回收 / 应用退出
     Busy --> Crashed: 进程退出码 ≠ 0
     Ready --> Crashed: 进程意外退出
-    Crashed --> Spawning: 指数退避重启（≤3 次）
-    Ready --> Stopped: 应用退出（SIGTERM→grace→kill）
-    Busy --> Stopped: 同上（先 abort 再退）
+    Crashed --> Spawning: 崩溃 watcher 退避复活（≤3 次）；或再次交互时 switch_session
+    Stopped --> Spawning: 空闲回收后再次交互（switch_session）
 ```
 
-- **优雅退出**：先发 `abort`（若 Busy）→ 等待 `agent_settled` 或 2s 超时 → SIGTERM → 3s 宽限 → SIGKILL。pi 的会话文件是即时 append 的，强杀只可能丢"最后一口气"的增量，不损坏文件（02 §7.5 的游标恢复负责补齐）。
+- **主动关闭**：`Worker::shutdown` 先置 `Stopped` → 发 `abort`（最多等 2s）→ 杀进程树并 `child.kill()` → `wait` 收尸。pi 的会话文件是即时 append 的，强杀只可能丢"最后一口气"的增量，不损坏文件（02 §7.5 的游标恢复负责补齐）；pi 1.10 的 stdin EOF/SIGTERM 有序关闭不由 Piggy 主路径依赖。
 - **崩溃恢复**：重启后 `switch_session` 回原文件，用 `get_entries(since=lastCursorId)` 增量补齐 UI（对话内容不丢，正在进行的生成丢失是预期行为）。
 
 ## 3. 关键选型与理由
@@ -130,12 +128,12 @@ pi 官方给出两条集成路径：SDK（同进程 Node 库）与 RPC（子进�
 2. 转录流需要的虚拟化窗口、流式 DOM 追加、`content-visibility` 优化需要完全的 DOM 控制权（04 §4–§5）；
 3. **antd v6（≥6.6）与本项目技术栈高度适配**：React 19 原生支持（v5 补丁包已移除）；**CSS 变量模式成为默认**（v5 需显式 `cssVar:true`，v6 起纯 CSS 变量架构，运行时样式成本大幅下降）；官方 dist 已预编译 React Compiler 产物，与我们的 React Compiler 全家桶同向；仅现代浏览器（系统 WebView 三平台均满足）。
 
-**VS Code 形态优先原则**：antd 默认视觉语言（圆角、阴影、品牌色、中密度）与 VS Code 工作台形态冲突时，一律以 VS Code like 为准——全部 design token 由 VS Code 主题派生覆写（10 §2.4“一份四吃”），token 调不平的场景改用自研件（裁决表见 04 §6）。
+**VS Code 形态优先原则**：antd 默认视觉语言（圆角、阴影、品牌色、中密度）与 VS Code 工作台形态冲突时，一律以 VS Code like 为准。主题是多源管线：DSH 设计令牌作为外壳基线（`styles/tokens.css`）、antd 用 ConfigProvider 最小 token 对齐、Monaco 语法色来自生成的 VS Code `tokenColors`、Shiki/xterm/dockview 各自同步（10 §2.4、04 §6）；token 调不平的场景改用自研件（裁决表见 04 §6）。
 
 ### 3.5 状态管理：zustand 双通道
 
 - **结构态**（消息列表、会话元数据、设置）：zustand store + immer，selector 细粒度订阅；React Compiler 保证组件级跳过。
-- **瞬态**（流式 delta、工具执行增量）：`subscribe` 直连 DOM 写入（不触发 React 渲染），仅在块/消息边界（`*_end` 事件）提交结构态。这是 60fps 流式的关键（04 §4.3、05 §3.3）。
+- **瞬态**（流式 delta、工具执行增量）：帧写进 `messages` store 中当前行的 `live` 槽位（只改这一行，不重挂、不重排行）；`message_end` 时把权威内容写进同一行并清槽位。行虚拟化卸载/重挂不丢内容（04 §3.2、§4.6）。
 
 不选 Redux（样板与运行时开销对桌面单机无收益）、不选纯 Context（更新粒度失控）。
 
@@ -144,9 +142,9 @@ pi 官方给出两条集成路径：SDK（同进程 Node 库）与 RPC（子进�
 | 用途 | 选择 | 备注 |
 |------|------|------|
 | 虚拟列表 | TanStack Virtual | headless，可配合自研渲染器 |
-| Markdown | unified/remark 生态 + rehype-sanitize + 流式安全的分段渲染（04 §5） | 代码高亮 Shiki 按需动态加载（05 §5） |
-| 终端仿真 | xterm.js（仅 Provider OAuth 登录流程与后期直连终端，06 外的独立特性） | portable-pty（Rust）供给 |
-| Tauri 插件 | global-shortcut、updater、dialog、opener、clipboard-manager、fs（受限 scope） | 最小权限集，见 08 §6 |
+| Markdown | `marked`（词法/块解析）+ 自研 AST→React 渲染器；不生成 HTML 字符串，原始 HTML 只当纯文本（04 §5） | 代码高亮 Shiki 按需动态加载（05 §5） |
+| 终端仿真 | xterm.js（底部面板终端 / bash pane） | portable-pty（Rust）供给 |
+| Tauri 插件 | dialog、updater、global-shortcut | 最小权限集；capabilities 只有 `core:default` + `core:window:allow-set-title`，文件访问全部走 Rust 窄命令（08 §6） |
 
 ## 4. 数据流（一次流式对话的完整路径）
 
@@ -166,25 +164,25 @@ sequenceDiagram
     P-->>R: stdout JSONL 事件流（逐 token delta）
     Note over R: 合帧器：16ms 窗口合并 text_delta<br/>（02 §5：帧 ≤ 60Hz）
     R-->>UI: event pi:frame:{tabId}（批量 delta）
-    UI->>UI: 瞬态通道：rAF 内直接追加 DOM（不 setState）
+    UI->>UI: 帧写入 messages store 的 live 槽位<br/>（只重渲染这一行，不重挂）
     P-->>R: message_end（权威消息快照）
     R-->>UI: event pi:commit:{tabId}
-    UI->>UI: 结构态提交：zustand messages 更新<br/>live block 转正为消息组件
+    UI->>UI: 同一行写入权威内容并清 live 槽位<br/>（行 id/下标不变，不重挂）
     P-->>R: agent_settled
     R-->>UI: event pi:state:{tabId}（isStreaming=false）
 ```
 
 设计原则：
 
-1. **受理与完成分离**：`prompt` 的 invoke 在 pi 返回 `response.success=true` 后即返回（"已受理"），真正的完成由 `agent_settled` 事件表达——与 RPC 协议语义严格一致（02 §4.1）。
+1. **受理与完成分离**：`prompt` 的 invoke 在 pi 返回 `response.success=true` 后即返回（"已受理"），真正的完成由 `agent_settled` 事件表达——与 RPC 协议语义严格一致（02 §7.1）。
 2. **一帧一事件**：Rust 对前端只暴露合帧后的 `pi:frame:*`（增量）与低频生命周期事件，WebView 的消息处理量与 token 速率解耦。
-3. **权威快照终态化**：流式期间的一切 DOM 追加都是"预览"，`message_end.message` 才是入 store 的权威数据（协议文档明确 "Treat message_end.message as authoritative"）。
+3. **权威快照终态化**：流式期间 live 槽位里的是"预览"，`message_end.message` 才是入 store 的权威数据（协议文档明确 "Treat message_end.message as authoritative"）。
 
 ## 5. 安全模型（摘要）
 
-1. **能力最小化**：Tauri capabilities 只授予所需权限；fs scope 限定在 `~/.pi/` 与用户显式选择的项目目录（08 §6）。
+1. **能力最小化**：Tauri capabilities 只有 `core:default` 与 `core:window:allow-set-title`；不启用 fs/opener 等插件，会话与文件访问全部经 Rust 窄命令并在 Rust 内校验（`fs_guard` 子树校验、`session_file_gate` 路径门，08 §6）。
 2. **密钥不出域**：API Key/OAuth token 只存在于 pi 自己的 `auth.json`；Piggy 的自有配置不含任何密钥；UI 呈现密钥时脱敏。
-3. **内容不信任**：LLM 输出与工具结果按不可信内容处理——React 默认转义 + Markdown 管线强制 `rehype-sanitize`；不使用 `dangerouslySetInnerHTML`（代码高亮输出除外，Shiki 输出限定白名单标签）。
+3. **内容不信任**：LLM 输出与工具结果按不可信内容处理——Markdown 自研渲染器直接产出 React 节点、不生成 HTML，原始 HTML 只当纯文本；全仓仅 `CodeBlock` 用 `dangerouslySetInnerHTML` 注入 Shiki 生成的高亮 HTML（`codeToHtml` + 白名单语言/转义，04 §5.2/§9）。
 4. **命令确认**：`extension_ui_request` 的确认类弹窗（02 §8）永远需要真实用户点击，不做自动同意。
 5. **pi 信任边界继承**：pi 自身的 project trust / bash 审批等机制在其进程内照常工作，Piggy 不越权代答（扩展 UI 弹窗除外，那本来就是转发给用户的）。
 

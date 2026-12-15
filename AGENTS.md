@@ -11,25 +11,25 @@ Sessions and config are therefore interchangeable with the pi CLI — same `~/.p
 started in the GUI can be resumed with `pi -c` and vice versa.
 
 `docs/` is the design single source of truth (written in Chinese). Start with `docs/00` → `docs/01`;
-before non-trivial changes skim `docs/15-handoff.md` §3, a 150+ item list of "learned the hard way" rules.
+before non-trivial changes skim `docs/15-handoff.md` §3, the distilled list of still-binding hard rules (stable `规矩 N` numbers are referenced from code and docs).
 
 ## Setup
 
-- Node ≥ 20 (dev + CI use 24), pnpm 11.24.0 (`packageManager`), Rust stable with the Tauri 2 toolchain.
+- Node 24 (dev + CI; Node 26 currently breaks the jsdom tests — see docs/15 §4.3b), pnpm 11.24.0 (`packageManager`), Rust stable with the Tauri 2 toolchain.
 - `pnpm install` — pnpm workspace covering `apps/*` and `packages/*`.
 - `pi` is an external runtime anchored at **1.10.0**; six anchors are reconciled by
-  `node apps/desktop/scripts/check-pi-pin.mjs`. Discovery order: explicit path in settings → `PI_BIN`
-  → bundled standalone (full SKU) → `PATH`.
+  `node apps/desktop/scripts/check-pi-pin.mjs`. Discovery: `PI_BIN` env wins; otherwise the `pi_source`
+  setting selects `system` (default: PATH → common install locations → bundled fallback), `bundled`
+  (full SKU standalone), or `custom` (explicit path).
 - Optional: system Chrome for the browser gates; `pnpm --filter @piggy/desktop exec playwright install chromium`
   for perf runs (playwright is declared only in `apps/desktop` — a bare `pnpm exec` from the root cannot find it).
 
 ## Commands
 
-Verified locally on macOS — 2026-10-24: `pnpm test`, `pnpm typecheck`, `pnpm lint`, single Rust test,
-`node apps/desktop/scripts/perf-run.mjs --lite`;
-2026-10-14: `pnpm build`, `pnpm test:rust`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-both CI static gates, single-test commands.
-**Not executed here**: `pnpm install`, `pnpm dev`, `tauri dev`/`build` (both SKUs), `ui:startup`, `ui:debug`, `test:contract`.
+Verified locally on macOS — 2026-12-15: `pnpm test`, `pnpm typecheck`, `pnpm lint`, `pnpm build`, `pnpm test:rust`,
+`cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`, both CI static gates, `pnpm test:contract`
+(pi 1.10.0), `pi-plugin-probe`, `guard-combo-probe`, `bundle:check`; `ui:startup` / `ui:issues` / `ui:debug --strict`
+/ `perf:lite` were last run 2026-12-13 (need `pnpm dev` + Chrome).
 
 | Purpose | Command |
 |---|---|
@@ -65,9 +65,9 @@ apps/desktop/src/            React frontend (React 19 + Vite 7 + zustand/immer +
   lib/                       ipc.ts (+ mockBackend for browser mode), paging, keymap, layoutLifecycle, coalesce glue
   test/                      most unit/component tests (co-located `*.test.ts(x)` next to sources also runs)
 apps/desktop/src-tauri/      Rust host
-  src/commands.rs            ~74 IPC commands; all registered in `lib.rs` `generate_handler!`
+  src/commands.rs            98 IPC commands; all registered in `lib.rs` `generate_handler!`
   src/pi/                    discovery, codec, process state machine, protocol passthrough, coalesce (≤60 Hz framing), permission
-  src/sessions/              registry (tab ↔ worker, recycling/sleep), list, transcript (paged reads), title
+  src/sessions/              registry (tab ↔ worker, recycling/sleep), list, transcript (paged reads), title, reqlog, stats_cache
   src/config/                paths, pi_files (auth/models/settings), app config
   src/provider/ src/plugin/ src/fleet.rs src/fs_guard.rs src/open_in_app/ src/pty.rs src/legal.rs
   resources/                 piggy-guard.js, piggy-bridge.js (generated), pi-plugins/, bundled pi (gitignored)
@@ -78,8 +78,9 @@ docs/                        design SSOT (00–21, Chinese) + screenshots
 ```
 
 Data flow for one streaming turn: UI `invoke` → Rust command → worker stdin → stdout JSONL →
-coalescer batches deltas into ≤60 Hz frames → `pi:frame` events drive transient DOM writes (no React state),
-`message_end` → `pi:commit` → zustand structural commit. Treat `message_end.message` as authoritative.
+coalescer batches deltas into ≤60 Hz frames → `pi:frame` writes only the current row's `live` slot in the
+messages store (the row is created at `message_start`; no separate DOM engine), `message_end` → `pi:commit`
+fills the same row with authoritative content. Treat `message_end.message` as authoritative.
 
 Boundaries that matter:
 
@@ -116,7 +117,8 @@ Boundaries that matter:
    extension directory carrying it and exits.
 7. **Frontend red lines (eslint, `apps/desktop/eslint.config.js`)**: no `antd` inside `features/chat/**`;
    no React imports or state setters on the `pi:frame` path (`lib/tabEvents.ts`, `lib/ipc.ts`,
-   `stores/messages.ts`, `lib/coalesce.ts`); no `setInterval` (bare or `window.`); no `dangerouslySetInnerHTML`.
+   `stores/messages.ts`, `lib/coalesce.ts`); no `setInterval` (bare or `window.`); no `dangerouslySetInnerHTML`
+   except the Shiki-generated HTML in `features/chat/CodeBlock.tsx` (docs/04 §5.2/§9).
    There is **no prettier** — eslint is the only JS/TS formatter-adjacent gate. Rust is rustfmt at 120 columns.
 8. **`styles/tokens.css` and `features/common/monaco-setup.ts` are hand-mirrored** — Monaco's `defineTheme`
    cannot read CSS variables. Import Monaco via canonical specifiers (`monaco-editor/editor/editor.api`);
@@ -126,17 +128,21 @@ Boundaries that matter:
 10. **UI gates are local-only**: `ui:startup` / `ui:issues` / `ui:debug --strict` need Chrome plus a running `pnpm dev`
     on :5195, and are not in CI. CI runs: frontend (typecheck, lint, vendor + pi-pin checks, tests, build),
     rust (`fmt --check`, `clippy --all-targets -- -D warnings`, `cargo test --lib --tests`), contract, perf-lite.
-11. **Test teardown guard (2026-10-24)**: React 19's scheduler `setImmediate` could run after jsdom teardown
-    ("window is not defined") and make `pnpm test` exit 1 while all tests passed. `src/test/setup.ts` now
-    wraps `setImmediate` in jsdom: callbacks that fire after the environment is gone are dropped; while jsdom
-    is alive they run normally. Five consecutive full runs exited 0. If the error reappears, check whether it
-    is a non-`setImmediate` unhandled error before calling it the old flake (docs/15 §4.3).
-12. **Upgrading pi** means six anchors + regenerated snapshots + contract tests: `check-pi-pin.mjs` reconciles
-    the anchors, `gen-*.mjs --check` verifies the generated Rust snapshots against pi sources, and
-    `pnpm --filter piggy-bridge typecheck` is the one seam that fails silently if the pinned types drift.
-13. **Fixed 2026-10-24**: `cargo test --lib` used to fail on macOS/CI with two environment-shaped tests —
-    `pi::process::tests::extension_args_never_carry_the_verbatim_prefix` (Windows-shaped assertion; now
-    `#[cfg(windows)]`, with the stripping behavior pinned cross-platform by the `plain_path_strips_verbatim_prefixes_on_every_platform`
-    unit test) and `open_in_app::resolver::tests::every_installed_catalog_bundle_resolves` (CI runners install
-    none of the gold apps; the reverse check now skips when the `CI` env var is set, dev machines still require ≥ 1).
-    Both fixes verified locally: lib 388 passed / 0 failed + integration suites green.
+11. **jsdom teardown guard**: React 19's scheduler `setImmediate` can fire after jsdom teardown
+    ("window is not defined") and make `pnpm test` exit 1 while every test passed. `src/test/setup.ts`
+    drops callbacks that fire after the environment is gone. If the error reappears, check whether it is a
+    non-`setImmediate` unhandled error before calling it a teardown flake (docs/15 §4.3a).
+12. **Upgrading pi** means six anchors + regenerated snapshots + bridge typecheck + real-pi contract tests +
+    probes: `check-pi-pin.mjs` reconciles the anchors, `gen-*.mjs --check` verifies the generated Rust snapshots
+    against pi sources, `pnpm --filter piggy-bridge typecheck` is the one seam that fails silently if the pinned
+    types drift, and `pi-plugin-probe` / `guard-combo-probe` cover the extension side (docs/15 规矩 132/171).
+    Also re-copy pi's `LICENSE` into `resources/pi-LICENSE.txt` and update the copyright holder everywhere
+    (`THIRD_PARTY_NOTICES.md`, `legal.rs`, `license.test.ts`, `mockBackend`, `about-dialog.test.tsx`).
+13. **Environment-shaped Rust tests**: `extension_args_never_carry_the_verbatim_prefix` is `#[cfg(windows)]`
+    (the stripping behavior is pinned cross-platform by `plain_path_strips_verbatim_prefixes_on_every_platform`),
+    and `every_installed_catalog_bundle_resolves` skips when `CI` is set (dev machines still require ≥ 1).
+14. **Docs describe the current state, not its history**: every doc states what is true now — current design,
+    contracts, gates, and known gaps. Do not append dated changelogs, "we used to / then changed to" narratives,
+    resolved-incident logs, or stale test counts; git commits are the change record. Keep one-line rationale
+    only where it explains a current constraint. Update the matching doc in the same change, and keep
+    `docs/15 规矩 N` numbers stable when code references them.

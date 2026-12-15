@@ -299,7 +299,7 @@ interface MessagesState {
    * **把这一轮落地**（worker 崩了/休眠了，或者一轮没等到 `message_end` 就落定）。
    *
    * 为什么必须有这个入口：`streaming` / 实时行 / 状态行全都只由 `message_end` 落地，
-   * 而 worker 崩掉时那个事件永远不会来 —— 实测（docs/15 §4）：崩了之后 `streaming`
+   * 而 worker 崩掉时那个事件永远不会来 —— 实测（docs/04 §2.1.5）：崩了之后 `streaming`
    * 仍是 `true`、实时行还挂着、"停止"按钮仍然可用，界面**假装还在跑**。
    *
    * 落地的形态复用"失败回合"那一套判读（`lib/turnFailure.ts`）：一条带 `stopReason`

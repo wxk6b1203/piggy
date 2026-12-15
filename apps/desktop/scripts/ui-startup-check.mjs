@@ -3132,8 +3132,8 @@ const wheelHold = await (async () => {
   /* ⚠️ 这一段**用自己的新标签**（2026-09-25 改）：从前蹭第 19 段那个 tab，而第 19 段的
      假流式（`streamFor(3400)`）可能还没跑完 —— 实测同一份代码有时 gap 一路长上去
      （读者拿住位置），有时在 25px 容差里被拽回底部，两次采样逐帧相同，说明是**时序**
-     而不是逻辑（docs/15 §4 记过这条 flaky）。用干净标签之后这一段只由自己决定。
-     注：这不代表应用侧没问题 —— "读者手势与残留流式叠加"那条仍未查清，缺口留在 docs/15 §4。 */
+     而不是逻辑（docs/15 §4.3a 记过这条 flaky）。用干净标签之后这一段只由自己决定。
+     注：这不代表应用侧没问题 —— "读者手势与残留流式叠加"那条仍未查清，缺口记在 docs/15 §4.1。 */
   const fresh = await page.evaluate(async () => {
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const stores = globalThis.__piggyStores;
@@ -3770,7 +3770,7 @@ const noticesAndDiff = await page.evaluate(async () => {
   return { notices, toolDiff, changed, headerOpen, diffTab };
 });
 
-/* ---------- 24. worker 崩/休眠：这一轮必须**当场落地**（docs/15 §4 的老缺口）----------
+/* ---------- 24. worker 崩/休眠：这一轮必须**当场落地**（docs/04 §2.1.5）----------
  * 缺口原文：崩了之后 `streaming` 仍是 true、实时行还挂着、"停止"按钮仍可用 —— 界面
  * 假装还在跑，而那个能把这一轮落地的 `message_end` 永远不会来。现在：
  * 崩/休眠 → `interruptTurn` 把实时块转正成一条 `stopReason='aborted'` 的消息（内容不丢）

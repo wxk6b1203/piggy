@@ -604,7 +604,7 @@ function Row({
 }) {
   const view = useStore(useMessages, (s) => s.tabs[tabId]?.byId[id] as MessageViewT | undefined);
   /* 工具行的窄摘要要的是**调用参数**（`运行命令 · pnpm test`），而参数在上一条助手消息里
-     —— store 在 `register()` 时做过一次 join（docs/03 §3.1 的 `toolCalls` 索引）。
+     —— store 在 `register()` 时做过一次 join（docs/03 §3.0g 的 `toolCalls` 索引）。
      这里按 `toolCallId` 取出来交给 `MessageView`；拿不到就是 undefined，行会退到结果首行。
      （只有"调用不在窗口里"的兜底 `toolResult` 行需要它：正常路径上工具行由助手消息里的
      `toolCall` 块渲染，参数就在块里，见 `ToolCallRow`。） */

@@ -168,7 +168,7 @@ fn bundled_plugin_dirs(resource_dir: Option<&std::path::Path>) -> Vec<crate::pi:
 pub fn run() {
     install_panic_hook(); // M4：崩溃安全
 
-    /* PATH 补齐必须**第一个**做（docs/17 §2.1）：打包后的 `.app` 从 Finder 启动时拿到的是
+    /* PATH 补齐必须**第一个**做（docs/17 §2.1b）：打包后的 `.app` 从 Finder 启动时拿到的是
     launchd 那套环境（PATH=/usr/bin:/bin:/usr/sbin:/sbin），nvm/homebrew/pnpm 的 bin 都不在
     里面 —— 而 pnpm 装的 `pi` 是 `#!/bin/sh` + `exec node …` 的垫片，于是
     `pi --version` 报 `line 48: exec: node: not found`，界面上是"pi 明明在，却起不来"。

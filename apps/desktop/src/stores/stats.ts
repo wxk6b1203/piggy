@@ -1,5 +1,5 @@
 /**
- * 会话统计 store（docs/14 §6）：`pi_get_session_stats` 的**唯一**前端消费者。
+ * 会话统计 store（docs/14 §4）：`pi_get_session_stats` 的**唯一**前端消费者。
  *
  * 背景：Composer 的上下文环与右栏「统计」视图需要同一份数据。此前只有右栏在拉取，
  * Composer 若也要环就得重复发 RPC——本 store 收敛为每 tab 一份，谁在订阅谁触发刷新。

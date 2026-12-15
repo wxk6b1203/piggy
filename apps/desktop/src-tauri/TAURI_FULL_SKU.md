@@ -69,7 +69,7 @@ tauri 用 `glob` crate 展开资源通配符（`tauri-utils/src/resources.rs:250
    ```
 2. **`PI_STANDALONE_URL`** —— 换成你自己的下载地址模板（占位符 `{VERSION}` `{OS}` `{ARCH}` `{ASSET}`）。
 3. **`PI_BIN` 环境变量** —— 运行期覆盖发现链，优先级高于内置二进制
-   （`src/pi/discovery.rs`：显式路径 → `PI_BIN` → 内置 → `PATH`）。
+   （`src/pi/discovery.rs`：`PI_BIN` 最高优先；否则按设置的 `pi_source` 走 `system`（默认 PATH → 常见位置 → 捆绑兜底）/`bundled`/`custom`）。
    macOS 上 GUI 启动的 `.app` 拿不到 shell 环境变量，所以这条实际只适合开发/QA。
 
 自定义 pi **必须保持**的东西：`--version` 退出码 0、`--mode rpc` 的 JSONL 分帧、

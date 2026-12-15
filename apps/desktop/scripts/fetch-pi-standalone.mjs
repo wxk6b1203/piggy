@@ -433,7 +433,7 @@ async function main() {
 
 /* `--print-proxy <url>`：只解析代理配置并打印（不联网）。
    给"公司网络里到底走没走代理"这件事故一个一眼能核对的自检入口，也方便本地验证
-   HTTPS_PROXY / HTTP_PROXY / NO_PROXY 的优先级（见 docs/17 §2.4）。 */
+   HTTPS_PROXY / HTTP_PROXY / NO_PROXY 的优先级（见 docs/17 §2.6a）。 */
 const printProxyAt = process.argv.indexOf('--print-proxy');
 if (printProxyAt >= 0) {
   const raw = process.argv[printProxyAt + 1];

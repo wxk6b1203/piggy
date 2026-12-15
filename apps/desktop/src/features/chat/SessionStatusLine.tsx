@@ -8,7 +8,7 @@
  * 外加成本（Piggy 额外保留，pi 提供 cost 而 DSH 无此概念）。
  *
  * 指标口径（全部来自 `get_session_stats`，pi docs/rpc-commands.md#get_session_stats）：
- *   轮 = userMessages；步 = assistantMessages + toolCalls（docs/11 §3 的步语义）
+ *   轮 = userMessages；步 = assistantMessages + toolCalls（docs/12 §3.9 的步语义）
  *   缓存命中 = cacheRead / (input + cacheRead)（口径在 lib/tokenFormat，3 位小数）
  *   tok/s = stats store 的实测增量速率，只在流式中显示
  */

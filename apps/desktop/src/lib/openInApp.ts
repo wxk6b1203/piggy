@@ -1,5 +1,5 @@
 /**
- * 「打开方式」前端载体（移植 DSH `dsh-client-ui-open-in-app` 的 controller，docs/11 §2.1）。
+ * 「打开方式」前端载体（移植 DSH `dsh-client-ui-open-in-app` 的 controller，docs/12 §6.5）。
  *
  * 三条与 DSH 对齐的语义：
  * 1. **可用列表每页只读一次**，失败当作"空表"（→ 不渲染按钮，而不是渲染一个坏按钮）；

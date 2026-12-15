@@ -2,7 +2,7 @@
 
 > 目的：让 Piggy（Tauri 桌面端）能**逐像素、逐结构**地复刻 DeepSeek Harness (DSH) Web GUI 的界面。
 > 方法：全部结论来自 DSH 源码精读（`/Users/wxk/Documents/Project/deepseek-harness`），每条都带 `文件:行号`。
-> 上游：[11-dsh-reference.md](11-dsh-reference.md)（截图级参考）、[14-ui-assessment-and-dsh-alignment.md](14-ui-assessment-and-dsh-alignment.md)（差距清单）。
+> 相关：[04-frontend-design.md](04-frontend-design.md)（Piggy 前端设计）、[14-ui-assessment-and-dsh-alignment.md](14-ui-assessment-and-dsh-alignment.md)（当前对齐现状与已知差距）。
 > 约定：`#12-…` 形式的路径一律相对于 DSH 仓库根；「§」引用本文档自身小节。
 
 ## 0. 一句话结论
@@ -130,7 +130,7 @@ return { sidebar: s, center: Math.max(0, viewport - s - r), rightbar: r }
   1. `AppFrame` 渲染一条 `-webkit-app-region: drag` 的 `.leadingBand`（高 52px，出现对话页签时 76px）。
   2. Windows 下 preload 打 `document.documentElement.dataset.windowsTitlebar = ''` 并写 `--dsh-windows-titlebar-height: 40px`（`#12-apps/desktop/src/preload-windows.ts:12-14`）；`AppFrame.module.css:26-55` 于是给 frame 加 `padding-top`、在中列左上切 16px 圆角、并用 `::before` 画一条 40px 拖拽带。
   3. macOS 全屏时 `html[data-fullscreen]` 让出红绿灯占位（`AppFrame.module.css:174-180`）。
-- **Piggy 结论**：Piggy 现在自绘 36px 标题栏（`14-ui-assessment…` §4）与 DSH 结构不同。要贴 DSH：删掉自绘标题栏，把品牌行放进侧栏顶部，用 Tauri 的 `decorations: false` + 自绘 drag region（等价于 `.leadingBand`），或在 macOS 用 `titleBarStyle: Overlay` + `trafficLightPosition`。
+- **Piggy 结论**：Piggy 不做自绘标题栏，品牌行在侧栏顶部，窗口使用系统原生装饰（`decorations` 默认）；不照搬 DSH 的 `hiddenInset` / vibrancy / 拖拽带。
 
 ### 1.6 状态栏在哪？
 
@@ -600,12 +600,10 @@ DOM（`MessageItem.tsx:184-228`）：`div.userRow > div.userStack > [div.attachm
 .thinkBody { padding: 4px 0 4px calc(22px + var(--dsh-content-font-delta, 0px)); min-width:0 }
 ```
 
-> **Piggy 落地（2026-12-10 用户要求）**：上面这条 `position: sticky` 照抄了，但
-> `.pg-vrow` 原来用 `transform: translateY(start)` 定位，带 transform 的祖先会让 sticky
-> **完全不跟滚动**（Chrome 实测）。现在虚拟化行改用 `top: start`（绝对定位，行数只有
-> 一屏多，成本可控），滚动容器顶部不再留 padding（留白挪到内容层），sticky 才能真正贴到 0；
-> 展开的那一行再关掉 `content-visibility`，避免几千像素的长行被跳过/恢复时产生位置跳变。
-> `background: var(--pg-bg-app)` 必须不透明，否则正文会从标题后面透出来。
+> **Piggy 落地**：上面这条 `position: sticky` 照抄，但虚拟化行的定位用绝对定位的 `top`
+> 而不是 `transform`（带 transform 的祖先会让 sticky 完全不跟滚动）；滚动容器顶部不留
+> padding（留白挪到内容层），展开的那一行关掉 `content-visibility`，sticky 标题背景必须不透明。
+> 详见 04 §2.1.6。
 
 **Markdown 阶梯**（`#12-packages/client/ui-primitives/src/markdown/MarkdownText.module.css`）：
 
@@ -700,47 +698,33 @@ DOM（`MessageItem.tsx:184-228`）：`div.userRow > div.userStack > [div.attachm
 
 每条消息是一个 `.flowItem`（`:75-89`），空座位保持 0 高但保留顺序位。回到底部按钮 `.toBottom` 在 `.toBottomSlot`（`:132-183`，z-index 8，Composer 常态 z-index 7 压在其上，见 §3.0）。
 
-### 3.5 「本轮文件改动」——**它已经不是一行 chips，而是一张卡片**
+### 3.5 「本轮文件改动」——**一张回合尾卡片，不是一行 chips**
 
-> ⚠️ **重要更正（Piggy 的 `11-dsh-reference.md` §2.1 写的是旧的"文件链接行"）**
-> 字面标签 `本轮文件改动` **已从代码树中删除**。它原先是 `#12-packages/client/ui-deliverables/src/client/ProducedFiles.tsx`
-> （`<div className={css.row} data-produced-files-row>`，标签 key `produced.label = '本轮文件改动'`，
-> `produced.more = '+ {count} 个文件'`，上限 `SHOWN_LIMIT = 6`，容器查询按 687/583/479/375/271px 分档、每 chip 预算 96px），
-> 在 commit `f937f4e23b` 中与 `ProducedFiles.module.css` 一起**被删除**，
-> 依据 `.agents/notes/implemented/feature/2026-09-11-turn-changed-files-card.zh.md:51`：
-> "卡片取代了中英文的『本轮文件改动』行"。
-> 当前替代品就是下面这张 `ChangedFiles` 卡片（标题 `已编辑 {count} 个文件`）。
-> `selectProducedFiles` 仅作为文件提及解析的输入残留（`ui-deliverables/src/client/index.ts:103-112`）。
-> `packages/client/ui-chat/src` 里**不存在任何 `chip` / `Chip` 标识符**。
-
-DSH 里这是**回合尾部的卡片**，属于独立包 `ui-deliverables`（不是 `ui-chat`）。
+DSH 的字面标签 `本轮文件改动` 已从代码树删除（commit `f937f4e23b`，旧的 `ProducedFiles.tsx`
+是文件链接行；`selectProducedFiles` 只作为文件提及解析的输入残留）。
+当前组件是下面的 `ChangedFiles` 卡片（标题 `已编辑 {count} 个文件`），属于独立包
+`ui-deliverables`（不是 `ui-chat`）；`packages/client/ui-chat/src` 里没有 `chip` / `Chip` 标识符。
 
 - 挂载点：回合尾插槽 `conversation.chat.turnTail`，入口 `#12-packages/client/ui-deliverables/src/client/Deliverables.tsx:57`（`DeliverablesTail`）→ `Deliverables`（`:71`）→ `ChangedFiles`（`Deliverables.tsx:95-97`）。注册见 `ui-deliverables/src/client/index.ts:61-81`。
 - 组件：`#12-packages/client/ui-deliverables/src/client/ChangedFiles.tsx:38`
 - 数据：`ChangesSummary`（宿主服务端读取，`changesSummaryUrl(sessionId, seq)`，`#12-packages/client/ui-deliverables/src/changes.ts`）
 - 折叠阈值：`const COLLAPSED_ROWS = 4`（`ChangedFiles.tsx:18`）
 
-> **Piggy 的点击口径（用户 2026-09-25 明确要求，与 DSH 不同）**：
-> DSH 的头部是"在右侧栏打开本回合 review 的第 0 个文件"、行是 `HoverCard` 预览；
-> Piggy 没有右侧预览面板，两个热区各开一个**标签页**，并且**分工**：
-> **头部 → 打开文件**（`openPreviewTab`，看"现在长什么样"）、
-> **底下那一行 → 打开 diff**（`openDiffTab`，看"改了什么"）。
-> 行上没有差异信息时退回文件预览 —— 点下去总有东西出来，不弹一个"没有差异"的空视图。
-> 头部提示语相应改成「打开文件」，两个热区都有 `aria-label` 说明它开什么
-> （`features/chat/ChangedFiles.tsx`）。
+> **Piggy 的点击口径（与 DSH 不同）**：DSH 的头部是"在右侧栏打开本回合 review 的第 0 个文件"、
+> 行是 `HoverCard` 预览；Piggy 没有右侧预览面板，两个热区各开一个**标签页**，并且**分工**：
+> **头部 → 打开文件**（`openPreviewTab`）、**底下那一行 → 打开 diff**（`openDiffTab`）。
+> 行上没有差异信息时退回文件预览 —— 点下去总有东西出来。头部提示语是「打开文件」，
+> 两个热区都有 `aria-label` 说明它开什么（`features/chat/ChangedFiles.tsx`）。
 
-> **Piggy 的 diff 数据（2026-12-11 用户报"总结卡片有一部分的 diff 没有显示"）**：
-> `edit` 用 pi 的 `details.patch`；`write` 没有 `details`，由 `writePatchOfCall` 从调用参数
-> 的 `content` 合成"全部新增"的 diff（新建文件准确；覆写文件看不到删除行，`DiffView`
-> 顶部会明说）。同一路径多次调用按行数**累加**，打开差异时优先真实 patch。
-> 这样卡片上每个改过的文件都有 `+N -M`，不再出现整行空白。
+> **Piggy 的 diff 数据**：`edit` 用 pi 的 `details.patch`；`write` 没有 `details`，由
+> `writePatchOfCall` 从调用参数的 `content` 合成"全部新增"的 diff（新建文件准确；覆写文件
+> 看不到删除行，`DiffView` 顶部会明说）。同一路径多次调用按行数**累加**，打开差异时优先
+> 真实 patch。卡片上每个改过的文件都有 `+N -M`，不出现整行空白。
 
-> **Piggy 的出现时机（2026-12-10 用户报）**：卡片只属于**已经结束的回合**，判据是
-> `TurnFold.closed`（段内没有流式行、不在等提问回答），**不是**全局 `streaming`。
-> 旧实现把正在跑的那一轮也收进来：回答还在流的时候卡片先冒出来、钉在"当前最后一行"，
-> 随后新行继续往下长 —— 用户看到的是"聊到一半跳出一张『已编辑 N 个文件』，答复排在它下面"。
-> 现在正在跑的那一轮不画（哪怕它已经有 `edit` 调用），落定后下一次提交才出现；
-> 前一轮已结束、后一轮在跑时，前一轮的卡片照常显示。`test/changed-files-timing.test.tsx` 锁住。
+> **Piggy 的出现时机**：卡片只属于**已经结束的回合**，判据是 `TurnFold.closed`（段内没有
+> 流式行、不在等提问回答），**不是**全局 `streaming`。正在跑的那一轮不画（哪怕它已经有
+> `edit` 调用），落定后下一次提交才出现；前一轮已结束、后一轮在跑时，前一轮的卡片照常显示。
+> `test/changed-files-timing.test.tsx` 锁住。
 
 DOM（`ChangedFiles.tsx:49-91`）：
 
@@ -973,7 +957,7 @@ div.root[.hero]
 
 **发送 / 停止图标**（内联 SVG，`InputBar.tsx:484-492`）——发送是 16×16 的向上箭头 path，停止是 `<rect x=3 y=3 width=10 height=10 rx=3 fill="currentColor"/>`。可直接复制这两段 path。
 
-> **Piggy 落地（2026-10-16）**：主键就是 `.pg-send-btn`，三态与 DSH 的 `primaryStops`
+> **Piggy 落地**：主键就是 `.pg-send-btn`，三态与 DSH 的 `primaryStops`
 > （`InputBar.tsx:303`）同一口径 —— 运行中 + 草稿空 = 停止（实心圆角方块，就是上面那个 `<rect>` 的内联 SVG），
 > 运行中 + 有草稿 = 入队，空闲 = 发送。状态挂在 `data-send-mode="stop|queue|send"` 上，
 > 细节见 04 §7.3。**`(interruptible)` 那第二粒 `button.primary` 没有移植** —— 它只在
@@ -981,9 +965,9 @@ div.root[.hero]
 > 子会话概念。⚠️ 这两个图标都别换成 codicon：`debug-stop` / `primitive-square` 是**描边**
 > 方块，压在强调色圆底上只剩 1px 线（截图对比过）。
 
-> **Piggy 落地（2026-12-10）：可拖拽高度 + 与正文同宽**。DSH 的输入区高度由内容
+> **Piggy 落地：可拖拽高度 + 与正文同宽**。DSH 的输入区高度由内容
 > 自动撑开（`.scroll { max-height: 336px }`）；Piggy 在这个上限内再加一条**顶边拖拽**
-> （用户："在上面一端支持拉大、拉小，并且有一个最大高度限制"）：8px 命中区、
+> 8px 命中区、
 > `cursor: ns-resize`、双击恢复自适应、`role="separator"` + ↑↓ 键盘可达，
 > 上下限 36/336 写在 `lib/composerSize.ts`（与 CSS 的 min/max-height 同值）。
 > 宽度不再沿用 DSH 的 760px 观感，而是与转录正文列**同一令牌** `--pg-transcript-content-w`
@@ -1205,9 +1189,9 @@ section.root[data-turn-trigger]
 文案：`chat.deepDiving` = `深度求索中`、`chat.deepDivingFor` = `深度求索中，用时 {duration} ···`
 （`locale.ts:89-90`）。
 
-> **Piggy 落地（2026-10-16，04 §2.1.9）**：`features/chat/RunningStatus.tsx`，
+> **Piggy 落地（04 §2.1.9）**：`features/chat/RunningStatus.tsx`，
 > `data-chat-running` / `.pg-running*`。四处**有意差异**：
-> ① 文案写「运行中」（用户明确要求，不用 DSH 的品牌说法「深度求索中」）；
+> ① 文案写「运行中」，不用 DSH 的品牌说法「深度求索中」；
 > ② 分隔线由 `Transcript` 传 `divider` 进来（Piggy 的转录是虚拟列表，拿不到 DSH 那条
 >    关系选择器；判据是"最后一行有输出"，空的助手行也算没输出）；
 > ③ 时钟住在组件里、用递归 `setTimeout`（本仓 eslint 禁 `setInterval`），
@@ -1216,7 +1200,7 @@ section.root[data-turn-trigger]
 >    Piggy 用自己画的猪头线稿（内联 SVG、`currentColor`）。上面那段 `.runningWhale*`
 >    与 APNG 资产在 Piggy 里**没有对应物**，别照抄。
 
-**读到哪记到哪 = 行锚点，不是裸像素**（Piggy 2026-09-23 对齐）：DSH 的阅读位置是
+**读到哪记到哪 = 行锚点，不是裸像素**：DSH 的阅读位置是
 `ChatScrollPosition = { anchorKey, anchorTop, scrollTop }` —— 视口顶端那一行的
 `data-chat-anchor-key` + 它到视口顶的距离，裸 `scrollTop` 只作兜底
 （`chat/use-chat-viewport.ts:166-200` 的 `capturePosition`：先用 `elementsFromPoint`
@@ -1294,7 +1278,7 @@ div.root[data-conversation-composer-overlay]
 
 ### 4.4 工具栏（`TrajectoryToolbar.tsx` + `.module.css`）
 
-> ⚠️ **没有角色过滤器**。工具栏只有 4 个按钮 + 1 个搜索框；唯一的"过滤"是文本搜索（全包 `grep filter` 只命中 `TrajectoryTable.tsx:514` 的 `filterRecords`）。`11-dsh-reference.md` §2.1 写的"过滤 + 搜索"应更正为"折叠控制 + 搜索"。
+> ⚠️ **没有角色过滤器**。工具栏只有 4 个按钮 + 1 个搜索框；唯一的"过滤"是文本搜索（全包 `grep filter` 只命中 `TrajectoryTable.tsx:514` 的 `filterRecords`）。
 
 ```
 div.root[role=toolbar][aria-label="轨迹工具栏"]
@@ -1476,7 +1460,7 @@ const KIND_LABEL_KEY: Record<TrajectoryCellKind, TrajectoryKey> = {
 > 注意：**中文标签是中文，英文标签是全大写**；`label` 字段名是 `kind.assistant`（不是 `kind.message`）。
 
 图标（`KIND_ICON`，`:123-131`）：system→settings、user→user、context→information、compacted→compact、message→sparkle、tool/subtool→wrench。
-**`11-dsh-reference.md` 提到的 `label` / `分支` 芯片在 kind 枚举里不存在**——轨迹的 kind 只有上面 7 种（"label" 是文档转述误差）。
+**`label` / `分支` 芯片在 kind 枚举里不存在**——轨迹的 kind 只有上面 7 种。
 
 芯片 DOM（`:2830-2866`）：
 
@@ -2292,7 +2276,7 @@ div.body[data-textpreview-body][data-textpreview-wrap]                          
 
 `data-path-clipped` 是**测量出来**的：`outer.toggleAttribute('data-path-clipped', inner.offsetWidth > outer.clientWidth)`（`PathLabel.tsx:24-27`）。
 
-> **Piggy：纯二进制不按文本打开（2026-12-10 用户要求）**。`fs_preview_read` 先读字节，
+> **Piggy：纯二进制不按文本打开**。`fs_preview_read` 先读字节，
 > 命中 NUL / 控制字符占比 > 10% / 非 UTF-8 时返回 `{binary:true,binaryReason}`（**不返回内容**）；
 > 前端 `FilePreview` 画一块居中占位（"这是二进制文件，不能以文本方式预览" + 原因 + 大小），
 > **不创建 Monaco**、语言条写「二进制」、换行/复制按钮禁用，真正的查看动作交给头部
@@ -2472,7 +2456,7 @@ DSH 每个客户端包都被 tsdown 打成「client bundle」，通过 `dsh.clie
 1. `apps/desktop/src/styles/` 下建 `tokens.css`（= `base.css` + `design-platform.css` + `gradient-shadow-text.css` + `scrollbar.css` + `shiki.css` + `corner-shape.css` 合并），Piggy 现有 `styles.css` 改为只引用令牌。
 2. `packages/ui/`（或 `apps/desktop/src/ui/`）建三个纯 React 层：`primitives/`（vendor `ui-primitives`）、`layout/`（抄 `AppFrame`）、`chat/`（抄 `ui-chat` 展示层）。全部零 cordis、零 DSH 类型导入，props 显式。
 3. 保留 Piggy 自己的状态层（zustand + Tauri invoke）作为「Host 事件 → 视图快照」的解释器，输出与 DSH chat node 结构同形的 `ChatSnapshot`，这样展示层几乎不用改。
-4. 图标一律从 `ui-primitives/src/icons/index.tsx` 取，删掉现有 emoji（`14-ui-assessment…` D4）。
+4. 图标一律从 `ui-primitives/src/icons/index.tsx` 取（Piggy 已统一为 codicons + Seti，见 13）。
 5. 三栏几何常量严格抄 §1.2；`--dsh-chat-content-width` / `--dsh-composer-card-max-width` 两个公式照抄，否则消息列与输入框对不齐。
 
 ---
@@ -2504,11 +2488,11 @@ DSH 每个客户端包都被 tsdown 打成「client bundle」，通过 `dsh.clie
 | `conversation.chat.assistant-actions` | list | session | 反馈等 |
 | `sidebar.right.pane.tab(.title)` / `sidebar.right.tab.guide` / `.menu.item` / `.document` | keyed/chain/list | session | 右侧栏各 tab 与文档渲染器 |
 
-## 附录 B · 对 Piggy 现有认知的关键更正
+## 附录 B · 常见误读与源码事实
 
-读完 DSH 源码后，以下几条与 `11-dsh-reference.md` / `14-ui-assessment-and-dsh-alignment.md` 的表述不一致，**以本文档为准**：
+以下几条容易与截图/旧资料混淆（尤其「文件链接行」「角色过滤器」「底部状态栏」「`@` 按钮」），**以本文档（DSH 源码核对）为准**：
 
-| # | 现有表述 | 源码事实 | 依据 |
+| # | 常见误读 | 源码事实 | 依据 |
 |---|---|---|---|
 | C1 | 「本轮文件改动 chips（消息下方的文件链接行）」 | **该行已被删除**（commit `f937f4e23b`），现在是 `ChangedFiles` **卡片**，标题 `已编辑 {count} 个文件`，顶部 60px 头部 + 可折叠文件行（默认 4 行） | `.agents/notes/implemented/feature/2026-09-11-turn-changed-files-card.zh.md:51`；`ui-deliverables/src/client/ChangedFiles.tsx:38-91` |
 | C2 | 轨迹有「角色芯片（系统/用户/**上下文**/助手/工具/**压缩**/**label**/**分支**）」 | kind 枚举只有 7 种：`system / user / context / message(助手) / tool / subtool / compacted`。**没有 `label`、没有 `分支`**；`子工具` 也常被漏掉。英文标签是**全大写**（SYSTEM/USER/CONTEXT/ASSISTANT/TOOL/SUBTOOL/COMPACTED） | `TrajectoryTable.tsx:52-60`；`TR/locales.ts:22-29`(zh) / `:224-231`(en) |

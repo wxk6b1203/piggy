@@ -40,7 +40,7 @@ async fn fs_list_dir_returns_string_names() {
     assert_eq!(entries[1]["name"].as_str().unwrap(), "a.txt");
 }
 
-/* ------------------- 「打开方式」（docs/11 §2.1）------------------- */
+/* ------------------- 「打开方式」（docs/12 §6.5）------------------- */
 
 /// 最小 base64 解码（**故意**不复用被测代码的编码器：两边独立实现，
 /// 编码器的字母表/填充由 `open_in_app::tests::base64_matches_rfc4648_vectors` 锁住）。

@@ -1,10 +1,8 @@
 /**
  * Fleet 视图（docs/06 §5）：A 层宿主编排 runs + B 层 piggy-bridge 会话内子代理。
  *
- * 说明：此视图在 2026-09-23 的一次批量改写事故中随 `RightBar.tsx` 一起丢失（见 docs/14 §0.1），
- * 本轮按 `stores/fleet.ts` 的现存接口重建。store 与测试当时均未受损，故行为以它们为准。
- * 2026-09-23 晚补：docs/09 §5.1 声称的 steer/提升为标签页/刷新当时并未真正落地，
- * 现补齐并加测试——**文档说"✅"不等于代码里有**。
+ * 入口按钮默认隐藏（`RightBar.tsx` 的 `SHOW_FLEET_ENTRY=false`），视图与 `fleet:*` 通道保留，
+ * 可由 `rightbar-view` 事件打开（docs/04 §1.6、docs/06 §5）。
  */
 import { useEffect, useMemo, useState } from 'react';
 import { cmd } from '@/lib/ipc';

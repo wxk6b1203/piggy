@@ -12,7 +12,7 @@
  *
  * 保留的差异：**不做语法高亮**。DSH 的 `FileDiff` 会 `useCodeHighlighter` 给两侧上色，
  * Piggy 的 shiki 管线挂在 `CodeBlock` 上（按整块文本上色），hunk 级别的双侧上色要另写一套
- * —— 这一版先不做（docs/14 的缺口表里记了）。
+ * —— 这一版先不做（docs/14 §3/§4 的缺口里记了）。
  */
 import { hunkHeader, hunkRows, renderedHunks, splitRows, MAX_RENDERED_LINES, type DiffHunk } from '@/lib/diff';
 

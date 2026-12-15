@@ -53,7 +53,7 @@ export async function ensureTabListeners(tabId: string): Promise<void> {
     un.push(
       await on(`pi:state:${tabId}`, (st: { state?: string } & Record<string, unknown>) => {
         if (st.state === 'sleeping') markSleeping(tabId); // 主动休眠/空闲回收（05 §4）
-        /* ⚠️ 崩了/睡了而这一轮**还在流**：必须当场把这一轮落地（docs/15 §4 那条缺口）。
+        /* ⚠️ 崩了/睡了而这一轮**还在流**：必须当场把这一轮落地（docs/04 §2.1.5）。
            从前这里只改 worker 状态，于是 `streaming` 一直是 true、实时行一直挂着、
            "停止"按钮一直可用 —— 界面假装还在跑，而那个 `message_end` 永远不会来。
            已流出的字不丢（`interruptTurn` 把实时块转正成一条「已中止」的消息）。

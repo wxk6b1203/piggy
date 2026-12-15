@@ -1,5 +1,9 @@
 # 13 · VS Code 资产清单（对 10 的核验与扩充）
 
+> **定位：VS Code 资产清点与研究快照**（分析基线：VS Code 1.140 源码；日期 2026-09）。
+> 本文回答“有哪些资产、许可是什么、能不能抄、坑在哪”，不是 Piggy 的现行实现规格。
+> 现行落地（Monaco 接入、主题多源管线、Seti/codicons、Diff 用自研 `FileDiff` 等）以 [10-vscode-assets.md](10-vscode-assets.md)、[04-frontend-design.md](04-frontend-design.md) §6 为准；文中提到的“10 §2.4 一份四吃”等是当时的规划表述。
+
 > 上游：[10-vscode-assets.md](10-vscode-assets.md)、[04-frontend-design.md](04-frontend-design.md) · 关联：[05-performance.md](05-performance.md)、[08-project-structure.md](08-project-structure.md) §3
 > 核验基准：`/Users/wxk/Documents/Project/vscode` — **VS Code 1.140.0**，commit `b761e4ed5a30fd66137ea5fab7f3b36d341b5d24`（Code - OSS 变体）。该 checkout **未安装 `node_modules`**，因此仓库内**不存在 `codicon.ttf`**（编译期从 npm 复制，见 §1.2）；字体体积数据取自 npm registry 上与本仓库 pin 一致的 `@vscode/codicons@0.0.46-40` tarball。
 > 定位：本文是 10 的**核验 + 扩充**，不是替代。10 的方向全部成立；本文修正其中的**事实性错误**并补上 10 完全遗漏的一整层资产（设计 token 注册表）。
@@ -702,10 +706,10 @@ const ALLOWED_CODICON_PX = new Set([16, 12]);   // 13/14/15px 一律判为「应
 
 | 资产 | 为什么不能搬 |
 |---|---|
-| **完整 workbench 源码**（`src/vs/workbench/**`，含 `workbench.common.main.ts` 的数百个 contribution） | 依赖整套 **DI/服务系统**（`createDecorator` + `Registry` + `IInstantiationService`）、layout grid、contextkey、命令/菜单/键位注册表、以及 **gulp + AMD/ESM 自定义打包链**。与 Vite + React 19 + Tauri 的技术栈正面冲突（10 §0 已否决 Theia/fork，理由成立） |
+| **完整 workbench 源码**（`src/vs/workbench/**`，含 `workbench.common.main.ts` 的数百个 contribution） | 依赖整套 **DI/服务系统**（`createDecorator` + `Registry` + `IInstantiationService`）、layout grid、contextkey、命令/菜单/键位注册表、以及 **gulp + AMD/ESM 自定义打包链**。与 Vite + React 19 + Tauri 的技术栈正面冲突（docs/10 已否决 Theia/fork，理由成立） |
 | **扩展宿主**（`src/vs/workbench/api/**`、`src/vs/workbench/services/extensions/**`） | 为**第三方扩展隔离**设计的进程分离 + RPC 协议；Piggy 是单一用途 cockpit，无此需求；引入即背上 `extensionHost` 进程与 `IExtensionService` 全部契约 |
 | **Electron 专属层** | `src/vs/platform/*/electron-main/**`、`src/vs/workbench/electron-browser/**`、`themeMainService.ts` 等；Tauri 用不上 |
-| **`vs/base/browser/ui/*` 原语**（`grid` / `sash` / `list` / `tree` / `splitview`） | 纯 TS class，各自依赖 `Disposable` store、`IListRenderer`、`IMouseEvent`/`IKeyboardEvent` 抽象与自己的 DOM helper——**复制一个要连带复制一张依赖网**。10 §0 选 dockview + react-resizable-panels 的决策正确 |
+| **`vs/base/browser/ui/*` 原语**（`grid` / `sash` / `list` / `tree` / `splitview`） | 纯 TS class，各自依赖 `Disposable` store、`IListRenderer`、`IMouseEvent`/`IKeyboardEvent` 抽象与自己的 DOM helper——**复制一个要连带复制一张依赖网**。docs/10 选 dockview + react-resizable-panels 的决策正确 |
 | **`product.json` 品牌标识** | `nameShort`/`nameLong` = `"Code - OSS"`、`applicationName` = `"code-oss"`、`win32DirName` = `"Microsoft Code OSS"`、`darwinBundleIdentifier` = `"com.visualstudio.code.oss"`、`win32RegValueName` = `CodeOSS` 及各类 `win32*AppId` GUID —— **标识的是 Microsoft 的发行版，勿抄** |
 | **`resources/` 品牌图** | `resources/darwin/code.icns`（189,124 B）、`resources/win32/code.ico`（90,909 B）、`resources/linux/code.png`（2,721 B）、`resources/server/favicon.ico`（34,494 B）、`server/code-192.png` / `code-512.png`（各 2,721 B）及整套 per-language `.icns`/`.ico` —— **全部 Microsoft 品牌资产，禁止复用**（§5.1 商标）。Piggy 需自备图标；命名上不得暗示 Microsoft 背书（官方认可形式为 *"[My Product] for Visual Studio Code"*，而非 *"Visual Studio Code [My Product]"*） |
 | **`extensions/*` 里其他扩展的 JS 实现** | 各扩展通常有独立 `LICENSE.txt` 与 `ThirdPartyNotices.txt`（如 `extensions/copilot/LICENSE.txt`、`extensions/mermaid-markdown-features/ThirdPartyNotices.txt` 含 MPL-2.0 块）——**逐个核验成本高，且大多与 Piggy 无关**。需要具体能力时按功能单点评估，勿整目录搬运 |
@@ -770,9 +774,9 @@ cp extensions/theme-seti/icons/seti.woff extensions/theme-seti/icons/vs-seti-ico
 | **11** | **`sessions/` 布局规范与聊天 CSS** | `src/vs/sessions/LAYOUT.md`（136 行）· `LAYOUT_CONTROLLER.md`（168）· `SINGLE_PANE_SCENARIOS.md`（174）· `SESSIONS.md`（239）· `SESSIONS_LIST.md`（122）· `MOBILE.md`（86）；CSS：`chatInput.css` 22,689 B · `chatWidget.css` 22,197 B · `sessionsList.css` 31,813 B · `chatCompositeBar.css` 20,161 B · `changesView.css` 10,434 B | **reference-only** | MIT（参考无需署名） | **0 人日**（阅读成本 ≈ 0.5 人日） | **10 §6 遗漏的高价值参考**：VS Code 官方对「会话即主体、编辑器降级」的拓扑裁决，逐条对应 04 §1 / 11 待决问题 |
 | **12** | **`vs/base` 原语实现语义**（grid / sash / contextkey / keybinding） | `src/vs/base/browser/ui/grid`、`.../sash`、`src/vs/platform/contextkey/common`、`src/vs/platform/keybinding/common` | **reference-only** | MIT | **0 人日**（10 §6 已列，路径复核存在） | 保持 10 的定位：只回答「为什么这么设计」，实现走 dockview / 自研 |
 | **13** | **workbench 基础 CSS** | `src/vs/workbench/browser/media/style.css`（12,648 B）· `floatingPanels.css`（38,956 B）· `chatPills.css`（8,591 B）· `part.css`（2,290 B）；`src/vs/editor/**/*.css`（67 个） | **reference-only** | MIT | **0** | 依赖 workbench DOM 与变量体系，移植会连带整棵依赖树 |
-| **14** | **完整 workbench 源码 / 扩展宿主 / DI / 构建链 / Electron 层** | `src/vs/workbench/**`、`src/vs/workbench/api/**`、`src/vs/platform/*/electron-main/**` | **❌ 不复用** | MIT 但架构不兼容 | — | DI + 服务 + 扩展宿主 + gulp/AMD 打包链与 Vite+React+Tauri 正面冲突（10 §0 否决 Theia/fork 的理由同样适用） |
+| **14** | **完整 workbench 源码 / 扩展宿主 / DI / 构建链 / Electron 层** | `src/vs/workbench/**`、`src/vs/workbench/api/**`、`src/vs/platform/*/electron-main/**` | **❌ 不复用** | MIT 但架构不兼容 | — | DI + 服务 + 扩展宿主 + gulp/AMD 打包链与 Vite+React+Tauri 正面冲突（docs/10 否决 Theia/fork 的理由同样适用） |
 | **15** | **VS Code 品牌资产**（图标 / 产品名 / `product.json` 标识） | `resources/darwin/code.icns`（189,124 B）· `resources/win32/code.ico`（90,909 B）· `resources/linux/code.png`（2,721 B）· `resources/server/favicon.ico`（34,494 B）· `product.json`（7,958 B） | **❌ 禁止复用** | 商标，非开源许可范围 | — | <https://code.visualstudio.com/brand>：*"Visual Studio Code, VS Code, and the Visual Studio Code icon are trademarks of Microsoft Corporation."* 仓库内**无**商标声明文件，勿据此推断可用 |
-| **16** | `@vscode/webview-ui-toolkit` | — | **❌ 已弃用** | — | — | 10 §0 结论复核成立（官方 2024 deprecated） |
+| **16** | `@vscode/webview-ui-toolkit` | — | **❌ 已弃用** | — | — | docs/10 结论复核成立（官方 2024 deprecated） |
 
 ### 7.1 与 10 §5 依赖白名单的差异
 

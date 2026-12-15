@@ -1,4 +1,4 @@
-//! 「打开方式」应用目录 —— 移植 DSH `dsh-host-open-in-app` 的 `catalog.ts`（docs/11 §2.1）。
+//! 「打开方式」应用目录 —— 移植 DSH `dsh-host-open-in-app` 的 `catalog.ts`（docs/12 §6.5）。
 //!
 //! 编译期固定的一张表：每个条目声明**按平台**依次尝试的定位链（locator chain）。
 //! 表里只有数据，平台解析在 `resolver.rs`，图标提取在 `icons.rs`。

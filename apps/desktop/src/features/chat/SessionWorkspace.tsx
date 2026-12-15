@@ -1,6 +1,6 @@
 /**
- * 会话工作面（M1：对话|轨迹 二级页签 + 扩展 Widgets 区，docs/04 §1.10/§2.1）
- * 头部行对齐 DSH（docs/14 §4 B1）：标题 + 模式胶囊 + 右侧操作。
+ * 会话工作面（对话|轨迹 二级页签 + 扩展 Widgets 区，docs/04 §1.10/§2.1）。
+ * 头部行对齐 DSH（docs/04 §2.1）：标题 + 右侧操作；**没有模式胶囊**（权限在 Composer）。
  */
 import { useState } from 'react';
 import { SessionWorkspaceComposer as Composer } from './Composer';

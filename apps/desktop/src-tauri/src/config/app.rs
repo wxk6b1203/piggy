@@ -22,7 +22,7 @@ pub fn traces_dir() -> PathBuf {
     config_dir().join("traces")
 }
 
-/// 运行期权限档位的**单一真相文件**（docs/17 §2.1）：`~/.piggy/permission/<tab>.json`。
+/// 运行期权限档位的**单一真相文件**（docs/17 §1.3）：`~/.piggy/permission/<tab>.json`。
 ///
 /// 守卫扩展每轮 / 每次工具调用读它；Rust 在切档时原子重写。
 /// 放在用户配置目录而不是临时目录：崩溃/重启后档位仍可解释，临时目录会被系统清掉。
@@ -180,9 +180,8 @@ pub struct PerfConfig {
     /// 子代理委派开关（docs/06 §6）。开启时给 pi 追加一段
     /// `--append-system-prompt` 策略，并由桥接扩展自动激活 `subagent` 工具。
     ///
-    /// **只在「完全权限」档生效**：限制档位的 `--tools` 白名单会把扩展工具整个过滤掉，
-    /// `getAllTools()` 里压根没有 `subagent`，开了也没用。这一条已在真机验证过，
-    /// 详见 `pi/process.rs::cli_args` 的注释。
+    /// 三个权限档位都可委派：限制档由运行期工具集补上 `subagent`/`subagents_enable`，
+    /// 子代理继承父会话权限（docs/06 §6.3、docs/17 §1）。
     #[serde(default)]
     pub subagent_delegation: bool,
     /// 生成的会话标题最多多少个**字符**（不是字节；docs/03 §2.16）。

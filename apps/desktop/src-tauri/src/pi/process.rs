@@ -124,7 +124,7 @@ pub fn cli_args(args: &SpawnArgs) -> Result<Vec<std::ffi::OsString>, String> {
              请重新安装 Piggy，或在设置里关闭子代理委派。"
             .to_string());
     }
-    /* 2026-11-07：不再传 `--tools`（docs/17 §2.1）。
+    /* 2026-11-07：不再传 `--tools`（docs/17 §1.1）。
     pi 的 `--tools` 在**注册期**过滤（`_isAllowedTool` 把工具从 registry 删掉），
     被过滤掉的工具事后 `pi.setActiveTools()` 也点不亮 —— 升档就只剩"重启"一条路。
     现在全量注册，由守卫扩展按档位在运行期收窄（`before_agent_start` + `tool_call` 双保险）。
@@ -622,7 +622,7 @@ mod tests {
         p
     }
 
-    /// 2026-11-07 起：**任何档位都不传 `--tools`**（docs/17 §2.1）。
+    /// 2026-11-07 起：**任何档位都不传 `--tools`**（docs/17 §1.1）。
     /// 传了就等于在注册期裁掉工具，`setActiveTools()` 再也点不亮它们 —— 升档只能重启。
     #[test]
     fn no_permission_mode_passes_a_tools_flag() {

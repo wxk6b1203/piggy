@@ -1,436 +1,281 @@
 # 02 · pi RPC 集成规格
 
 > 上游：[01-architecture.md](01-architecture.md) · 下游：[03-module-design.md](03-module-design.md)、[04-frontend-design.md](04-frontend-design.md)
-> 事实来源：pi 官方 `docs/rpc.md`（命令/事件/类型）、`docs/session-format.md`、`docs/sessions.md`、`docs/settings.md`、`docs/models.md`、`docs/providers.md`。本文所有引号内语义均出自上述文档。
+> 事实来源：pi 1.10.0 的 `docs/rpc.md`、`rpc-commands.md`、`json.md`、`rpc-extension-ui.md`、`message-types.md`、`session-format.md`、`compaction.md`；实现见 `apps/desktop/src-tauri/src/pi/`、`sessions/` 与 `apps/desktop/src/lib/`。
 
-本文是 Rust 侧 `pi/` 模块与前端协议层的实现规格。规则：**本文没写的 pi 行为不得被代码假设**；标记 `【契约验证】` 的条目进入 09 M0 契约测试。
+本文是 Rust 侧 `pi/` 模块与前端协议层的实现规格。规则：**本文没写的 pi 行为不得被代码假设**；标记 `【契约验证】` 的条目归入 §9，结论以基线 pi 1.10.0 的实测为准。
 
 ## 1. 协议总则与分帧（Framing）
 
-RPC mode 是 stdio 上的 JSONL 协议：
+RPC mode 是 stdio 上的 JSONL 协议，四类记录：**命令**（stdin，一行一条，`id` 可选，Piggy 恒带字符串 id）、**响应**（`{type:"response", id?, command, success, data|error}`；成功只代表受理/执行，不代表模型完成）、**会话事件**（stdout，通常无 `id`；`bash_execution_update` 携带来源 `bash` 命令的 `id`）、**Extension UI 记录**（`extension_ui_request`/`extension_ui_response`，§8）。
 
-- 命令：JSON 对象写入 stdin，**每行一条**；
-- 响应：`type:"response"`，含命令回执（可携带请求 `id` 用于关联）；
-- 事件：agent 事件以 JSON 行流式写往 stdout，无 `id`（`bash_execution_update` 例外，携带来源 `bash` 命令的 `id`）。
-
-**分帧规则（协议文档原文要求）**：
-
-1. **只以 LF（`\n`）切分记录**；接受可选的尾部 `\r`（剥离之）；
-2. **不得**使用会把 Unicode 行分隔符（U+2028/U+2029）当作换行的通用行读取器——它们是 JSON 字符串的合法字符（Node `readline` 因此不合格）。
-
-Piggy 实现约定：
-
-- **Rust codec（03 §2.2）按字节扫描 `b'\n'` 分帧**：Rust 字符串以 UTF-8 编码，`0x0A` 字节只会作为换行符出现（多字节 UTF-8 序列的续字节最高位恒为 1，不可能等于 `0x0A`），天然规避 U+2028/2029 问题；跨 chunk 的半行必须缓冲；对 stdout 的**最后一行无换行结尾**的情况按 `end` 信号冲刷（进程退出前）。
-- **写侧同理**：每条命令必须以 LF 结尾——`serde_json::to_string` 不自带换行，stdin 单写者统一补齐（M0 实测教训：漏 LF 会让 pi 永远等不到完整行，全部命令超时）。
-- 前端永远不直接接触原始流（只见 Rust 合帧后的结构化事件），因此 TS 侧不存在分帧风险。
+**分帧规则**：只以 LF（`\n`）切分记录，接受并剥离可选尾部 `\r`；**不得**使用会把 U+2028/U+2029 当作换行的通用行读取器（它们是 JSON 字符串的合法字符，Node `readline` 因此不合格）。Piggy 实现：`pi/codec.rs` 按字节扫描 `b'\n'`（UTF-8 续字节最高位恒为 1，不可能等于 `0x0A`），跨 chunk 缓冲半行，EOF 冲刷无换行结尾的最后一行，跳过空行；写侧由 stdin 单写者补 LF；前端不接触原始流，只消费 Rust 合帧后的结构化事件。
 
 ## 2. pi 二进制定位与启动
 
 ### 2.1 发现顺序
 
-1. Piggy 设置中的显式路径（`piPath`）；
-2. 环境变量 `PI_BIN`；
-3. **应用内置 pi（捆绑官方 standalone，M2 起默认存在，08 §7.1）**；
-4. `PATH` 上的 `pi`（Windows 为 `pi.exe` / `pi.cmd`）。
+`pi/discovery.rs` 的优先级：
 
-内置优先于 PATH 的理由：**发布确定性**——每个 Piggy 版本与契约矩阵验证过的 pi 版本成对发布；追求最新版的用户可在设置开启"优先使用系统 pi"。捆绑使最终用户**零前置安装**（无需 Node/npm/pi）。
+1. **`PI_BIN` 环境变量**：显式覆盖，永远优先于设置；值不是现存文件时**直接报错**，不回退；
+2. 否则按 `~/.piggy/config.json` 的 `pi_source`：
 
-启动时执行 `pi --version` 并**显示**它（设置页「运行」页签的"当前生效"那一行），
-但**没有**"低于锚点就阻止建会话"这道门禁 —— 2026-10-09 复查：全仓没有任何 semver 比较，
-`--version` 只被存进 `PiBinary.version` 供显示。这是刻意保留的状态：
-0.87.1 → 1.1.0 → 1.2.0 → 1.4.0 → 1.5.0 → 1.10.0 的 RPC/事件/会话条目面实测无破坏（1.2.0 的 `modes/rpc/` 与 1.1.0 **零 diff**；1.4.0 的 `modes/rpc/` 与扩展 `types.ts` 相对 1.2.0 同样**零 diff**；1.10.0 的 `modes/rpc/rpc-types.ts` 相对 1.5.0 **零 diff**，扩展 `types.ts` 只增不删；docs/15 规矩 132/156/171），
-而版本门禁会在"用户自己装了更新的 pi"时挡住一个其实能用的组合。
-未找到二进制时进入引导页（含 `curl -fsSL https://pi.dev/install.sh | sh` 与
-`npm install -g --ignore-scripts @earendil-works/pi-coding-agent` 两种安装指引）。
+| 来源 | 解析 | 缺失行为 |
+|---|---|---|
+| `system`（默认） | `PATH`（Windows 按 `PATHEXT` 生成 `pi.exe`/`pi.cmd`/…；无扩展名 `pi` 只在是真 PE 时接受）→ 常见安装位置 → 捆绑 pi | 系统没有且包内也没有 → `NotFound`；包内有捆绑则回退 `bundled` 并如实报告来源 |
+| `bundled` | `resource_dir/resources/pi/pi`（Windows 为 `pi.exe`） | 报「应用未捆绑 pi（lite SKU）」，不退回系统 pi |
+| `custom` | 设置里的 `pi_path` 绝对路径 | 报路径不存在/未填写，不退回其他来源 |
+
+启动时执行 `pi --version`（退出码必须 0）并记录 `PiBinary { path, version, source, via, fromEnv }`；**没有最低版本/semver 门禁**（用户自己装更新的 pi 不应被挡住）。设置页显示当前实际生效的路径、版本、来源与发现方式；`PI_BIN` 生效时明确提示设置被覆盖。启动时找不到 pi 不阻断应用：首次建 tab 失败显示错误横幅，设置页显示「当前没有可用的 pi 二进制」；之后每次建 tab 按发现链重试，spawn 遇 `PI_BINARY_MISSING` 会重新发现并重试一次。打包后的 `.app` 启动第一步补齐登录 shell 的 `PATH`（17 §2.1b）。
 
 ### 2.2 spawn 参数
 
+`pi/process.rs::cli_args` 当前实际传入（**不传 `--provider`/`--model`/`--session-dir`/`--tools`**；模型与思考级别走 RPC，`--tools` 会破坏运行期升档）：
+
 ```
-pi --mode rpc
-   [--provider <p>] [--model <pattern>]        # 仅当 tab 显式指定启动模型
-   [--name <显示名>]                            # 新会话且用户已命名
-   [--no-session]                              # 临时草稿
-   [--session-dir <path>]                      # 用户覆盖了会话目录时
-   [--session <path|id>]                       # 打开既有会话【契约验证 C1：rpc.md "Common options" 未列 --session，但 sessions.md 表明其为全局 CLI 参数；M0 实测，若不支持则改用 spawn 后首条 switch_session】
+pi --mode rpc [--session <path>] | [--no-session] [--name <显示名>]
+   --extension <piggy-guard.js>          # 所有档位（文件存在时）；限制档缺失则拒绝启动
+   [--extension <piggy-bridge.js>] [--extension <resources/pi-plugins/<name>> ...]  # 桥接用于 Fleet/委派数据面
+   [--no-mcp]                            # 仅限制档（read-only / workspace）
+   [--append-system-prompt <piggy-subagent-policy.md>]  # 开启子代理委派时
 ```
 
-**环境与 cwd**：
+新会话预建空文件后也用 `--session`；`--no-session` 用于 Fleet lane 与契约测试；`--extension` 目录按 `bundled_plugins` 配置注入。
 
-- `cwd` = tab 绑定的项目目录（决定 pi 的项目资源发现与会话目录命名，01 §2.2）；
-- 环境**继承宿主**，另注入 `PI_OFFLINE=0` 缺省与用户在设置中配置的代理变量；不清洗用户环境（pi 需要读取 `ANTHROPIC_API_KEY` 等既有变量，见 pi `docs/providers.md` 的解析顺序：runtime override → auth.json → 环境变量 → fallback）；
-- Windows 上 `pi.cmd` 需经 `cmd /C` 包装 spawn【契约验证 C2】。
+- 扩展注入顺序固定：**守卫 → 桥接 → 捆绑插件**；守卫必须先于覆盖型插件注册（17 §2.2c）。限制档守卫缺失报 `GUARD_SCRIPT_MISSING`；开启委派时策略缺失报 `SUBAGENT_POLICY_MISSING`、限制档桥接缺失报 `SUBAGENT_BRIDGE_MISSING`；捆绑插件缺失/未启用只是不注入（17 §2.2b）。
+- **环境与 cwd**：`cwd` = 标签页项目目录（决定项目资源发现、会话目录命名与写入边界）。环境继承宿主，并注入 `NO_COLOR=1`、`PIGGY_HOST=piggy`、`PIGGY_GUARD_ROOTS=<cwd>`、`PIGGY_PERMISSION_MODE`、`PIGGY_PERMISSION_FILE=<~/.piggy/permission/<tab>.json>`、限制档的 `PIGGY_PERMISSION_TOOLS`/`PIGGY_GUARD_SCRIPT`，以及开启委派时的 `PIGGY_SUBAGENT_DELEGATION=1`/`PIGGY_SUBAGENT_ALLOWED_TOOLS`。`SpawnArgs.envs` 只用于测试隔离（如 `PI_CODING_AGENT_DIR`）的显式追加，不覆盖同名注入项。
+- 子进程 `kill_on_drop(true)`；Windows 追加 `CREATE_NO_WINDOW`（17 §2.8b）；权限档位文件在 spawn 前原子写入，失败报 `PERMISSION_FILE_WRITE_FAILED`。
 
 ### 2.3 就绪握手
 
-spawn 后依次：`get_state` →（若返回 `sessionFile`）绑定 tab↔session。`get_state` 5s 超时视为 spawn 失败（进入 01 §2.3 的 Failed 分支，展示 stderr 尾部）。
+spawn 后 `get_state`（冷启动预算 **40s**）→ 若返回 `sessionFile` 则绑定 tab↔session。超时/失败视为 spawn 失败：收掉进程树并把 stderr 尾部交回界面。握手不持 registry 锁（§3.1）。初始游标由后台 `spawn_cursor_init` 补齐，不占打开路径（§6.3）。
 
 ## 3. 命令层（Rust `pi/client.rs`）
 
-### 3.1 关联与超时
+### 3.1 关联、超时与生命周期
 
-- 每条命令分配**进程内单调递增 `id`**（u64→字符串），写入 pending map（`id → oneshot sender + 截止时间`）；
-- 响应到达：按 `id` 路由到 oneshot；无 `id` 的响应按 `command` 字段与最近同类型未决请求关联（协议允许省略 id）【契约验证 C3：观察实际实现是否总是回显 id；Piggy 默认总是携带 id，规避该歧义】；
-- 超时**分四档**（2026-10-09 复查统一，此前只有 `get_state` 一个拿到了冷启动预算，
-  同一条链上 `set_session_name` 还是 30s —— 同一个冷进程两套判据，报错会自相矛盾）：
+- 每条命令分配**进程内单调递增 `id`**（u64→字符串），写入 pending map（`id → oneshot sender`）；等待方同时盯住响应、deadline 与 worker 终态。响应**只按 `id` 路由**；无 `id` 响应（如 malformed JSON 的 `parse`）不匹配任何 pending，被忽略（§10）。【契约验证 C3：pi 原样回显字符串 id】
+- 超时分档：
+
   | 档 | 值 | 谁用 | 理由 |
   |---|---|---|---|
-  | 冷启动 `COLD_START_TIMEOUT` | **40s** | `get_state`、`switch_session`、`new_session`、`set_session_name`、`get_available_models` | 同一个 pi 进程里只有**第一条**命令要付"起 node + 读配置 + 加载扩展 + 读会话"的钱；凡是**可能成为第一条**的都用它（一次性标题生成就是 spawn 完不握手直接发 `set_session_name`） |
+  | `COLD_START_TIMEOUT` | **40s** | `get_state`、`switch_session`、`new_session`、`set_session_name`、`get_available_models` | 只有进程的第一条命令付「起 node + 读配置 + 加载扩展 + 读会话」的成本；一次性标题/改名 worker 会 spawn 后直接发 `set_session_name` |
   | 默认 | 30s | 其余有界命令 | — |
-  | 长命令 `LONG_TIMEOUT` | **120s** | `get_entries`、`get_messages`、`get_tree` | 要读很久但**一定有尽头**。此前传 `None`＝永不超时，而一个卡住的 pi 会把调用方永久挂住 —— `revive` 就是在 registry 锁里调 `get_entries` 的 |
-  | 兜底 `BASH_FALLBACK_TIMEOUT` / `COMPACT_FALLBACK_TIMEOUT` | **600s / 300s** | `bash`、`compact` | 真的可能跑几分钟（用户命令 / LLM 压缩），2026-10-28 前是 `None`＝永不超时；超时只表示"不再等最终回执"，进程侧可 `abort`/`abort_bash` 中止。兜底数值不是期望等待 |
-- **等待期同时盯住 worker 终态**（2026-10-28 H4）：`fail_all_pending` 是 pending 的唯一批量清理点、
-  只在 run_reader 退出时跑一次——落在它之后插入的请求，进程死透也无人收槽，调用方（Tauri 命令）
-  会**永久挂死**。现在 `request` 在订阅终态通道后**先看一次当前值**，再 select `state_rx.changed()`：
-  状态已经是 Crashed/Stopped（例如 `ready_worker` 返回后、订阅前刚好死掉）时立即以
-  `pi worker exited before responding…` 了结，而不是白等 600s 兜底；`run_reader` 也改为
-  **先定终态、再收 pending、最后收尸**，让 `ready_worker` 尽早停止发放死 worker。
-- **握手不持 registry 锁**（2026-10-09）：`create_tab` 拆成「锁内 spawn → **锁外握手** → 锁内记账」
-  （`sessions/registry.rs::create_tab_unlocked`），复活同理（`revive_unlocked`，带"正在复活"占位）。
-  此前握手在锁里，一次慢启动会让所有标签页的命令一起等（契约用例 C15 量这条：最久一次抢锁 < 300ms，红检 480ms）；
-- **stdin 单写者**：所有命令经 mpsc 通道串行写入并 flush，避免交错写坏 JSONL。
+  | `LONG_TIMEOUT` | **120s** | `get_messages`、`get_entries`、`get_tree` | 读很久但一定有尽头；卡死时不能永久挂住调用方 |
+  | `BASH_FALLBACK_TIMEOUT` | **600s** | `bash` | 用户命令可能跑几分钟；超时只是不再等最终回执，可 `abort_bash` |
+  | `COMPACT_FALLBACK_TIMEOUT` | **300s** | `compact` | 一次 LLM 总结可能很慢 |
+  | `abort` | **60s** | `abort` | 等 pi 回到 idle 才回；`shutdown` 内主动中止只用 2s 宽限 |
+
+  超时移除 pending 槽并在错误里写出真实等待秒数；迟到响应因无 pending 被丢弃。
+- **等待期盯住 worker 终态**：订阅状态通道后先看当前值，已是 `Crashed`/`Stopped` 则立刻以 `pi worker exited before responding…` 失败，不白等长超时。`run_reader` 退出时**先定终态、再 `fail_all_pending`、最后 `wait` 收尸**。
+- **握手/复活不持 registry 锁**：`create_tab_unlocked` / `revive_unlocked` 都是「锁内 spawn → **锁外握手** → 锁内记账」，复活另有 `reviving` 占位防并发双起；spawn 后任何失败都经 `bind_or_kill` 收掉进程树（C15 断言建 tab 期间别的命令抢锁最久 < 300ms）。**stdin 单写者**：命令经容量 64 的 mpsc 串行写入、补 LF 并 flush；通道满时写侧等待。
 
 ### 3.2 命令 → UI 能力映射总表
 
-Piggy 前端能力到 RPC 命令的完整映射（实现闭环校验：G2 的每项操作都在此表）：
-
-| UI 能力 | RPC 命令 | 备注 |
+| UI 能力 | RPC 命令（参数） | Piggy IPC / 备注 |
 |---|---|---|
-| 发送消息（含图片） | `prompt` + `streamingBehavior` | 流式中发送必须带 `steer`/`followUp`，否则协议报错（见 §7.2）；`images: [{type:"image",data,mimeType}]` |
-| 打断执行 | `abort` | 等 idle 后才回响应 |
-| 清空排队并还原输入 | `clear_queue` → `abort` | 实现"Esc 还原编辑器文本"（协议文档明示此流程），返回的 steering/followUp 文本回填 composer |
-| 排队转向消息 | `steer` / `follow_up` | 与 prompt+streamingBehavior 等价的两条直达命令 |
-| 队列模式 | `set_steering_mode` / `set_follow_up_mode` | `all` / `one-at-a-time` |
-| 新建会话 | `new_session`（可带 `parentSession`） | 注意 `data.cancelled`（扩展可取消） |
-| 恢复/切换会话 | `switch_session(sessionPath)` | 注意 `cancelled` |
-| 分支 | `fork(entryId)` / `clone` / `get_fork_messages` | fork 返回被 fork 的原文，回填 composer |
-| 会话树 | `get_tree` / `get_entries(since)` | 游标增量同步见 §6.4 |
-| 全量消息 | `get_messages` | 消息为 `AgentMessage`（§5.2） |
-| 重命名会话 | `set_session_name` | `get_state.sessionName` 回读 |
-| 切模型 | `set_model(provider, modelId)` / `get_available_models` / `cycle_model` | 模型选择器数据源 |
-| Thinking | `set_thinking_level` / `get_available_thinking_levels` / `cycle_thinking_level` | 级别：off/minimal/low/medium/high/xhigh/max |
-| 压缩 | `compact(customInstructions?)` / `set_auto_compaction` | 结果含 summary/usage |
-| 自动重试 | `set_auto_retry` / `abort_retry` | |
-| 直执行 bash | `bash(command)` + `id` | 流式 `bash_execution_update` 按 id 关联；结果可能 `truncated:true` + `fullOutputPath`（GUI 提供"打开完整日志"） |
-| 取消 bash | `abort_bash` | |
-| 统计 | `get_session_stats` | tokens/cost/contextUsage（上下水位条） |
-| 导出 HTML | `export_html(outputPath?)` | Piggy 的 IPC **忽略前端传的 outputPath**（前端 `/export` 只发 tabId）；否则被攻破的 webview 能让 pi 往任意路径写 HTML。要"另存为"必须走原生保存对话框 + 可信路径 |
-| 命令面板数据 | `get_commands` | 扩展命令/技能/提示模板 → `/name` 经 `prompt` 调用；注意协议注明：TUI 内建命令（/settings 等）不在此列、经 prompt 发送不会执行，GUI 需过滤或映射为本地功能 |
+| 发送消息（含图片、流式排队） | `prompt{message, images?, streamingBehavior?}` | `pi_prompt`；`data.disposition` 为 `started`/`queued`/`handled`；流式中必须带 `steer`/`followUp`（§7.2） |
+| 打断执行 | `abort` | `pi_abort`；60s 预算，等 idle 才回；不清队列（§7.3） |
+| 队列取回 / 清空 | `clear_queue` | `pi_clear_queue`；返回 `{steering, followUp}` 并清空；队列视图权威内容来自 `queue_update` |
+| 会话创建 / 打开 / 切换 | 新会话与打开既有会话走 `--session` 启动参数；`switch_session{sessionPath}` | `tab_create`；协议 `new_session` 已封装为 `pi_new_session`，当前 UI 无调用；`switch_session` 仅复活路径内部调用（不检查 `cancelled`，以随后 `get_state` 为准） |
+| 分支 / 会话树 | `fork{entryId}` / `clone` / `get_fork_messages` / `get_tree` | `pi_fork`/`pi_clone`/`pi_get_fork_messages`/`pi_get_tree` 已注册；前端无入口，`/fork` `/clone` 标为不支持 |
+| 转录全量兜底 | `get_messages` | `pi_get_messages`；`data` 为 `{"messages":[…]}`（不是裸数组）；仅在无会话文件或分页读失败时使用（§6.1） |
+| 轨迹 / 条目 | `get_entries{since?}` | `pi_get_entries`；`data` 为 `{entries, leafId}`；非法 `since` 返回 `success:false` |
+| 重命名 | `set_session_name{name}` | `pi_set_session_name`；`session_rename` 与自动标题走一次性只读临时 worker（带守卫，不握手直接发） |
+| 模型 / Thinking | `get_available_models`、`set_model`、`set_thinking_level`、`get_available_thinking_levels`、`cycle_thinking_level` | `pi_get_available_models`、`pi_set_model`、`pi_set_thinking_level`、`pi_get_available_thinking_levels`、`pi_cycle_thinking`；`cycle_model` 未使用；级别 `off/minimal/low/medium/high/xhigh/max` |
+| 压缩 / 自动重试 | `compact{customInstructions?}`；`set_auto_compaction`/`set_auto_retry`/`abort_retry` 未暴露 | `pi_compact`；压缩与重试默认由 pi 开启，事件仍消费（§4.1） |
+| 直执行 bash | `bash{command}` + 请求 `id`；`abort_bash` | `pi_bash` / `pi_abort_bash`；流式 `bash_execution_update` 按 `id` 关联；`data` 可含 `truncated`/`fullOutputPath`/`fullOutputError`；`excludeFromContext` 未使用 |
+| 统计 / 导出 | `get_session_stats`、`export_html` | `pi_get_session_stats`（按会话文件大小缓存）；`pi_export_html` **忽略前端 `outputPath`**，用 pi 默认落点（cwd 相对 `pi-session-<…>.html`），UI 原样显示返回的 `path` |
+| 命令面板 | `get_commands` | `pi_get_commands`；只含扩展命令、prompt 模板、skill；pi 内建斜杠命令由 `lib/slashCommands.ts` 补表（§6.2） |
+
+`get_state` 由 `pi_get_state` 供握手、模型选择器与 `agent_settled` 后刷新（含 `sessionFile`/`sessionId`/`sessionName`/`model`/`thinkingLevel`/`pendingMessageCount` 等）；`set_steering_mode` / `set_follow_up_mode` 未暴露（用 pi 默认 `one-at-a-time`）；`permission_*` 不是 RPC 命令，走守卫与运行期档位文件（17 §1）。
 
 ### 3.3 bash 语义（易错点）
 
-协议明确：`bash` 结果在**下一次 `prompt` 时**才进入 LLM 上下文（转为 `Ran \`cmd\`\n输出` 格式的 UserMessage）；多次 bash 可先于一次 prompt 累积。GUI 的"终端页签"必须按此语义呈现（显示"将随下一条消息注入上下文"提示），不得假装即时对话可见。
+`bash` 结果在**下一次 `prompt` 时**才进入 LLM 上下文（`BashExecutionMessage` 转为 `Ran \`cmd\`\n输出` 的 UserMessage；`excludeFromContext:true` 时只落会话、不进上下文）；多次 bash 可先于一次 prompt 累积。GUI bash 面板必须提示「将随下一条消息注入上下文」，不得假装即时对话可见；`bash_execution_update` 只是实时输出流。
 
 ## 4. 事件层（Rust 路由 → 前端）
 
 ### 4.1 事件 → UI 映射总表
 
-| 事件 | 前端呈现 |
-|---|---|
-| `agent_start` | 输入区锁定为"运行中"状态 |
-| `agent_end(messages, willRetry)` | 运行指示器过渡；`willRetry` 时保留 |
-| `agent_settled` | 终态：输入区解锁、队列清空确认 |
-| `turn_start` / `turn_end(message, toolResults)` | 转录"回合"分隔；回合折叠分组 |
-| `message_start(message)` | 开启实时块（§5.1） |
-| `message_update(usage, assistantMessageEvent)` | 瞬态通道直写 DOM（§4.2） |
-| `message_end(message)` | 权威快照入 store，实时块转正 |
-| `tool_execution_start/update/end` | 工具卡片：args 摘要 → 累积输出（update 的 `partialResult` 是**累积量非增量**，直接替换显示）→ 终态 + isError |
-| `bash_execution_update(id, delta)` | 终端页签按 id 追加 |
-| `queue_update(steering, followUp)` | composer 上方队列 chips（可逐条撤回 = `clear_queue` 后重排队） |
-| `compaction_start(reason)` | 顶部横幅 + 进度；`reason: manual/threshold/overflow` |
-| `compaction_end(reason, result, aborted, willRetry, errorMessage?)` | `result` 的字段见下；**失败/中断时 pi 不落盘条目**，所以界面必须改口（不许说"完成"）；`willRetry` 时保留指示器 |
-| `entry_appended(entry)` | **durable 条目落盘的唯一通知**（`agent-session.js:487/680/2419`，rpc-mode 原样转发）。`entry.type === "compaction"` 时它就是压缩的权威形状——`summary` / `firstKeptEntryId` / `tokensBefore` / `usage` / `details` / `fromHook` 都在里面（轨迹行据此构造，见 03 §3.0f） |
-| `auto_retry_start/end` | toast 显示 attempt/maxAttempts/delayMs 倒计时，`abort_retry` 可取消 |
-| `summarization_retry_*` | 状态条轻提示 |
-| `extension_error` | 开发者日志 + 可选 toast |
-| `extension_ui_request` | 弹窗/通知路由（§8） |
+路由（`pi/process.rs::handle_line`）：`message_update` 的 delta 进 `FrameCoalescer`，块边界信号立即冲刷，产出 `pi:frame:{tab}`；`agent_start`/`agent_settled`/其他事件先冲刷待发帧，再以 `pi:commit:{tab}` 发出（带 `seq`/`t`，§5.3）；`extension_ui_request` 走 `pi:ui-req:{tab}`；`response` 只按 `id` 交回 pending，不进事件通道。
 
-**压缩的载荷形状**（pi `dist/core/agent-session.d.ts:54-71` + `dist/core/compaction/compaction.d.ts:18-27`，
-落盘条目见 pi `docs/compaction.md` §CompactionEntry Structure）：
+| 事件 | 前端呈现 / 当前消费方 |
+|---|---|
+| `agent_start` | `messages` 置 `streaming=true` 并记本轮时钟起点 |
+| `agent_settled(aborted)` | 一轮落定：`messages` 清 `streaming`、撤 retry/compaction 提示、落地未收到 `message_end` 的流式行（`aborted:true` 标「已中止」，否则标失败）；`queue` 收尾、`questions` 清空；后台标签记未读；刷新统计并回读 `get_state` |
+| `message_start(message)` | 助手消息建流式占位行（其他角色不建行） |
+| `message_update(usage, assistantMessageEvent)` | 合帧为 `pi:frame` 驱动实时块（§4.2） |
+| `message_end(message)` | 权威快照：助手消息替换同一行；`user`/`toolResult` 追加（`toolResult` 并进工具行）；`system` 跳过；`queue` 摘除已落地用户消息；`trajectory` 追加行 |
+| `tool_execution_start` / `tool_execution_update` / `tool_execution_end` | `start` 在轨迹视图建「运行中…」工具行；转录里的工具行已由助手消息的 `toolCall` 块即时出现；`update`/`end` 当前不消费（结果经 `toolResult` 的 `message_end` 进入转录） |
+| `bash_execution_update(id, delta)` | bash 面板按 tab 追加输出；`id` 对应发起它的 `bash` 请求 |
+| `queue_update(steering, followUp)` | 队列 dock：与 pi 的全量快照对账（§7.2b） |
+| `compaction_start(reason)` / `compaction_end(...)` | `messages` 插/收「压缩中」提示行；轨迹按 `result`/`aborted`/`errorMessage` 写终态（失败/中断不得显示「完成」）；`reason: manual/threshold/overflow`；`willRetry` 时保留后续指示 |
+| `entry_appended(entry)` | 扩展 `appendEntry`、缓存预热或边界草稿追加条目时发出，**不是所有持久条目的通配通知**；当前轨迹只处理 `type==="compaction"` 的条目，其余持久内容以 `get_entries`/分页读为准 |
+| `auto_retry_start/end` / `summarization_retry_*` | 前者进 `messages` 的「重试中」提示行（attempt/maxAttempts/delayMs/errorMessage）；后者透传不消费 |
+| `extension_error` | `messages` 插/累计「扩展报错」行（按来源分行、不随 `agent_settled` 撤销）；pi 启动期失败另由 `pi:state.stderrTail` 翻译成提示 |
+| `extension_ui_request` | 弹窗/通知/提问卡/Fleet 数据面路由（§8） |
+| `agent_end` / `turn_start` / `turn_end` / `session_info_changed` / `thinking_level_changed` | 透传，当前 UI 不消费（终态以 `agent_settled` 为准；回合折叠由转录行推导） |
+
+**压缩的载荷形状**（pi `compaction.md` + `core/compaction/compaction.ts`）：
 
 ```ts
-// compaction_end.result
-{ summary: string; firstKeptEntryId: string; tokensBefore: number;
-  estimatedTokensAfter?: number;            // ⚠️ 只在事件里，不落盘
-  usage?: Usage; details?: unknown }        // 默认实现：{ readFiles, modifiedFiles }
-// entry（会话文件 / get_entries 里的那条）
-{ type: "compaction"; id; parentId; timestamp; summary; firstKeptEntryId;
-  tokensBefore; usage?; fromHook?; details? }   // 另有 systemMessage（压缩后的整份系统提示词）
+// compaction_end.result（成功时有；aborted 缺省；失败时有 errorMessage 且无 result）
+{ summary; firstKeptEntryId; tokensBefore; estimatedTokensAfter?; usage?; details? }
+// 会话文件 / get_entries 的条目（type:"compaction"）
+{ type:"compaction"; id; parentId; timestamp; summary; firstKeptEntryId; tokensBefore; usage?; fromHook?; details?; systemMessage? }
 ```
 
-**`systemMessage` 永远不进转录**：它是压缩后的整份新系统提示词（真机一条 10 KB+），
-带上它等于把刚省下的载荷又还回去。Rust 侧 `compaction_row` 只转上表那些字段，
-并有测试钉住（03 §2.19）。
+**`systemMessage` 永远不进转录**：它是压缩后的整份新系统提示词，带上它等于把刚省下的载荷又还回去。Rust `sessions/transcript.rs::compaction_row` 只投影 `summary/tokensBefore/firstKeptEntryId/details/usage/fromHook/timestamp` 并排除 `systemMessage`，有单测钉住（03 §2.19）。实时轨迹由 `trajectory` 合并 `compaction_start` →（条目落盘）→ `compaction_end` 为一行；手动/自动压缩的权威结果来自 `compaction_end.result`。
 
 ### 4.2 `message_update` 的组装规则（协议重点）
 
-协议已移除累计快照，客户端必须**自行组装**：
+RPC 的 `message_update` **仅增量**：`assistantMessageEvent` 不带累计 `partial` 快照，客户端自行组装：按 `contentIndex` 定位块（每条助手消息从 0 重新开始）；`text_start`/`thinking_start` 定块类型，`text_delta`/`thinking_delta` 即时追加；`toolcall_start` 给 `id`+`toolName`，`toolcall_delta.delta` 是参数 JSON 分片（缓冲拼接，半截不解析），`toolcall_end.toolCall` 才是完整调用；`text_end`/`thinking_end` 给块权威内容；`message_end.message` 是整条消息的最终权威值；顶层 `usage` 是累计用量（流式期间可能为 0）。
 
-- 按 `contentIndex` 定位块；
-- `toolcall_start` 给出 `id`+`toolName`，`toolcall_delta.delta` 是参数分片（**缓冲拼接，不渲染**），`toolcall_end.toolCall` 才是完整调用；
-- `text_delta`/`thinking_delta` 即时可渲染；
-- 顶层 `usage` 是累计用量（流式期间可能为 0）。
-
-Rust 合帧器（§5）负责把这些 delta 按 16ms 窗口合并后再过 IPC，前端只在块边界做状态提交。
+Rust 合帧器按 16ms 窗口合并 delta 再发 IPC；块边界信号（`*_start`/`*_end`/`toolcall_start`/`toolcall_end`）入帧后立即冲刷；前端只在块边界与 `message_end` 做结构提交。
 
 ## 5. 类型与数据模型
 
 ### 5.1 内容块与消息（serde 透传原则）
 
-`AgentMessage` = `UserMessage | AssistantMessage | ToolResultMessage | BashExecutionMessage | CustomMessage`（role 判别）。Assistant 内容块：`text` / `thinking` / `toolCall`；UserMessage.content 可为字符串或 `TextContent|ImageContent` 块数组，带 `attachments`。
-
-**Rust `protocol.rs` 只强类型化 Piggy 需要读写的字段，其余以 `serde_json::Value` 透传**（`#[serde(flatten)] extra`）。理由：pi 协议向前演进（新增块类型/字段）时 Piggy 不崩、不丢数据——未知块在 UI 显示为"未知块（原始 JSON 可查看）"。前端 `packages/pi-protocol` 同样以 zod schema `passthrough` 校验。
+`AgentMessage` 按 `role` 判别，pi 1.10.0 的角色集合为：`system`、`user`、`assistant`、`toolResult`、`bashExecution`、`custom`、`branchSummary`、`compactionSummary`（未知角色也必须容忍）。助手内容块：`text`/`thinking`/`toolCall`；用户内容为字符串或 `TextContent|ImageContent` 数组；`toolResult` 带 `toolCallId`/`toolName`/`content`/`details`/`isError`。**Rust `protocol.rs` 只强类型化 Piggy 要读写的字段，其余以 `serde_json::Value` 透传**（未知块/字段不丢），使协议演进时 Piggy 不崩、不丢数据；前端 `packages/pi-protocol` 以 zod `passthrough` 校验，并保留 `z.string()` 兜底角色。
 
 ### 5.2 会话条目（entries vs messages）
 
-- `get_messages`：**当前上下文视图**（压缩后历史不在内）；
-- `get_entries`：**append-only 全量树**（含压缩前历史与废弃分支），条目含 message/modelChange/thinkingLevelChange/usage/compaction/branchSummary/custom/label/sessionInfo 等（`docs/session-format.md`）。
+- `get_messages`：**当前上下文视图**（压缩后历史不在内）；来自 agent 内存态；
+- `get_entries`：**append-only 全量树**（含压缩前历史与废弃分支），条目类型：`message`、`thinking_level_change`、`model_change`、`usage`、`compaction`、`branch_summary`、`custom`、`custom_message`、`context_edit`、`label`、`session_info`（`docs/session-format.md`）；
+- `get_tree`：树视图数据（`{tree, leafId}`）；当前前端无入口。
 
-Piggy 的转录视图默认走 messages；"历史考古"视图与分支树走 entries/tree。
+Piggy 转录默认走会话文件分页（§6.1）；轨迹视图与历史考古走 `get_entries`；`get_messages` 只做兜底。
 
-### 5.3 事件信封（`seq` + `t`，2026-11-07 补）
+### 5.3 事件信封（`seq` + `t`）
 
-pi 的事件本身**没有**时间戳/序号（只有 `message.timestamp` 与 `tool_execution_end.durationMs`），
-所以时序由**宿主**在发出时补齐：`pi:frame:<tab>` 与 `pi:commit:<tab>` 共用 `FrameCoalescer`
-的一个计数器（`pi/coalesce.rs::stamp`）：
+pi 事件本身**没有**时间戳/序号（只有 `message.timestamp`、`tool_execution_end.durationMs` 等），时序由宿主补齐：`pi:frame:{tab}` 与 `pi:commit:{tab}` 共用 `FrameCoalescer` 的一个计数器（`pi/coalesce.rs::stamp`），`seq` 为该 tab 从 1 起的单调序号（帧与提交共用，空帧不发送也不占号），`t` 为墙钟毫秒（`SystemTime::UNIX_EPOCH`）。
 
-| 字段 | 语义 |
-|---|---|
-| `seq` | 该 tab 的单调递增序号（从 1 起；帧与提交共用，空帧不占号） |
-| `t` | 墙钟毫秒（`SystemTime::UNIX_EPOCH`） |
-
-用途：轨迹时间线、首字延迟、每步耗时、`stats` 的 tok/s 都能用 `(seq, t)` 算，
-不必靠前端"收到时刻"（那只反映 IPC 排队，不反映 pi 何时产出）。回放历史会话时
-这两项**不可重建**（当时没记），前端必须容忍缺失——`Frame` 的 zod schema 里两者是必填，
-但只约束**实时帧**；历史回放走 entries，不经过这个 schema。
-
-mock 后端（`lib/mockBackend.ts`）在 `emit()` 一处补同样的信封，避免"真实后端有时间、
-mock 没有"的偏差（AGENTS.md 规矩 4 的同一类）。
+`pi:ui-req`/`pi:state` 不是事件提交，不带信封。用途：轨迹时间线、首字延迟、每步耗时、`stats` 的 tok/s 可用 `(seq, t)` 计算，不依赖前端「收到时刻」。历史回放没有这两项，前端必须容忍缺失——`Frame` 的 zod schema 只约束实时帧；回放走 entries/分页。`lib/mockBackend.ts` 在 `emit()` 一处补同样信封。
 
 ## 6. 会话文件管理（Rust `sessions/`）
 
-### 6.1 存储（事实）
+### 6.1 存储
 
-会话文件位于 `~/.pi/agent/sessions/--<path>--/<timestamp>_<session-id>.jsonl`（`<path>` 为 cwd 路径分隔符替换为 `-`；版本 v3 树结构；首行 SessionHeader）。删除 = 删文件（pi 有 trash 机制，Piggy 优先移入系统回收站/`.trash` 兜底）。
+默认会话文件：`~/.pi/agent/sessions/--<cwd 编码>--/<时间戳>_<session-id>.jsonl`（`<cwd>` 去掉一个前导分隔符，再把 `/`、`\`、`:` 替换为 `-`；版本 v3 树结构；首行 SessionHeader）。会话根优先级（pi 口径，Piggy 不传 `--session-dir`）：`PI_CODING_AGENT_SESSION_DIR` > `settings.json` 的 `sessionDir` > `<agent>/sessions`；**自定义 `sessionDir` 是叶子目录**，所有项目会话平铺其中，不再有 `--<cwd>--` 层（03 §2.18）。
 
-**根目录可以被改**（`main.ts:675-679`）：`--session-dir` > `PI_CODING_AGENT_SESSION_DIR` > `settings.json` 的 `sessionDir` > 默认 `<agent>/sessions`；agent 目录本身又被 `PI_CODING_AGENT_DIR` 覆盖。注意自定义 `sessionDir` 在 pi 那边是**叶子**目录——所有项目的会话平铺在里面，不再有 `--<path>--` 那一层。Piggy 侧解析口径与两种布局的扫描见 03 §2.18 / §2.8。
+**懒落盘**：pi spawn 后即分配 `sessionFile`，但**首个 LLM 回合完成才写盘**；bash 直执行等仅追加内存条目的操作不触发落盘（C5 确认）。列表扫描、互斥、崩溃恢复都必须容忍「已分配未落盘」中间态。
 
-**懒落盘【M0 契约实测】**：`get_state.sessionFile` 在 spawn 后即分配路径，但文件**首个 LLM 回合完成才写盘**；bash 直执行等仅追加内存条目的操作不触发落盘。依赖文件存在性的功能（列表扫描 §6.2、互斥 §6.3、崩溃恢复 §7.5）必须容忍"已分配未落盘"中间态。
+**新会话预落盘**：pi 对 `--session <空文件>` 立即写入 SessionHeader 并置 flushed（`_setSessionFile` 空文件分支），此后直接追加。Piggy 新建会话（`tab_create` 无 `session_path`）先按 pi 约定预创建空文件再以 `--session` 打开；预创建失败回退 `SessionTarget::New`（懒落盘）。终端 pi 自建的会话仍是懒落盘。
 
-**新会话预落盘【M1 实测】**：pi 对 `--session <空文件>` 会立即写入 SessionHeader 并置 flushed（`_setSessionFile` 的空文件分支），此后所有条目直接追加。Piggy 新建会话（`tab_create` 无 session_path）据此先按 pi 命名约定预创建空文件再打开，空白会话从创建起即持久化、重启可见；预创建失败时回退懒落盘。终端 pi 自建的会话仍是懒落盘，扫描器保留对"已分配未落盘"的容忍。
+**删除** = `trash::delete` 移入系统回收站（失败直接报错，不硬删）；按路径操作会话的 IPC 先过 `session_file_gate`（绝对路径、`.jsonl`、无 `..`、canonicalize 后位于生效会话根内）。**Piggy 只读会话文件，绝不改写 pi 的 JSONL。**
 
-**转录的显示真相是文件，不是 `get_messages`【2026-09-23 改】**：打开会话时前端调
-`session_page`（Rust 直接读文件尾部一页，03 §2.19），不再用 `get_messages` 一次性搬整段上下文。
-理由有三条，都是实测的：
-
-1. **`get_messages` 给的是"当前上下文"**（`agent-session.ts:1303` = `agent.state.messages`）：
-   压缩过的会话里，压缩之前的历史已经被摘要取代——而文件里那些条目**还在**，
-   它们才是"这个会话发生过什么"。分页读文件顺带把压缩行、`bashExecution` 一起带回来；
-2. **代价**：真机 11.7 MB 的会话，`get_messages` 要等 pi 载入并把整段上下文序列化过 IPC，
-   而尾部一页只要读 269 KB（最后 50 行）；同一台机器上 Rust 侧量到 5.1 ms vs 93 ms；
-3. **顺序与去重**：文件是 append-only 的权威序列，用 `role:timestamp` 去重后，
-   实时 `pi:commit` 继续往里追加，两条来源不会打架。
-
-兜底：没有会话文件（尚未落盘）或文件读不出来 → 退回 `get_messages`，此时不显示「加载更早」。
-**磁盘一个字节都不省**——Piggy 只读会话文件，绝不改写 pi 的 JSONL。
+**转录的显示真相是文件，不是 `get_messages`**：打开会话时前端调 `session_page` 直接读文件尾部一页（默认至少 50 行、至少覆盖 5 轮，上限 300 行/1 MB，见 03 §2.19）；`session_outline`/`session_todo` 另做整段扫描。理由：`get_messages` 是「当前上下文」，压缩前历史已被摘要取代而文件条目仍在；长会话一次性搬整段历史会产生大量 IPC 载荷与解析开销；文件是 append-only 权威序列，实时 `pi:commit` 继续追加时前端按 `role:timestamp` 去重。兜底：无会话文件或读失败 → 退回 `get_messages`（此时 `hasMore=false`，不显示「加载更早」）。
 
 ### 6.2 列表扫描（零进程成本）
 
-`sessions/list.rs` 直接扫描目录：顺序读每个文件——SessionHeader（id/cwd/创建时间）、首条用户消息、
-以及**全文件最后一条** `session_info` 的名字（`set_session_name` 之后还会继续追加对话条目，
-最新名字可能被挤到文件中间；2026-12-10 修）——再 stat（size/mtime）→ 会话侧栏数据。
-不 spawn 任何 pi 进程。解析结果按 `(文件长度, mtime)` 做进程内缓存，聊天的写入不会触发全量重扫。
-带 debounce 的 fs watcher（notify crate）保持列表新鲜（pi CLI 在终端产生的会话也实时出现）。
-
-**pi 的内建斜杠命令不在 RPC 协议里【2026-09-23 核实】**：`get_commands` 只返回
-扩展命令（`extensionRunner.getRegisteredCommands()`）、prompt 模板与 skills
-（`rpc-mode.ts:682-712`）；pi 自己那 24 条内建命令（`core/slash-commands.ts` 的
-`BUILTIN_SLASH_COMMANDS`：`compact` / `new` / `model` / `thinking` / `name` / `export` /
-`copy` / `resume` / `tree` / `fork` / `clone` / `reload` / `quit` …）是**交互模式本地解析**的，
-协议里一个字都没有。所以界面必须自己补一张表（03 §3.0c）：能做的映射到已有 RPC
-（`compact` → `pi_compact`、`name` → `set_session_name`、`export` → `export_html`…），
-做不到的明确标"暂无入口"——**绝不能把 `/compact` 当普通消息发给模型**。
+`sessions/list.rs` 直接扫描目录，顺序读每个文件：SessionHeader（id/cwd/创建时间）、首条用户消息、全文件**最后一条** `session_info` 的名字（改名后仍会继续追加对话，名字可能落在文件中间），再 stat（size/mtime）→ 会话侧栏数据；不 spawn 任何 pi 进程。解析结果按 `(文件长度, mtime)` 进程内缓存；带 300ms 合并的 notify fs watcher 刷新列表，终端 pi 产生的会话也会出现。**pi 的内建斜杠命令不在 RPC 协议里**：`get_commands` 只返回扩展命令、prompt 模板与 skills；pi 内建命令（`core/slash-commands.ts` 的 `BUILTIN_SLASH_COMMANDS`：`compact`/`new`/`model`/`thinking`/`name`/`export`/`copy`/`resume`/`tree`/`fork`/`clone`/`reload`/`quit` 等）由交互模式本地解析。Piggy 在 `lib/slashCommands.ts` 自己补表：能做的映射到既有 IPC（`/compact` → `pi_compact`、`/name` → `pi_set_session_name`、`/export` → `pi_export_html`…），暂做不到的（`/fork` `/clone` `/reload`…）明确标「暂无入口」——**绝不能把 `/compact` 当普通消息发给模型**。
 
 ### 6.3 打开互斥
 
-registry 保证一个会话文件同时只被一个 worker 打开（01 §2.2）。若文件正被终端里的 `pi` 使用：pi 侧自身行为未文档化【契约验证 C4：双开同文件的实测行为；Piggy 保守策略 = GUI 打开前检测 mtime 活跃度并警示，不强制锁】。
+registry 保证一个会话文件同时只被一个 worker 打开（01 §2.2）。C4 实测：**pi 自身不互斥**——同一文件第二个进程 `switch_session` 成功且双方都能写；Piggy 只做 GUI 内互斥，不检测终端 pi 是否正在使用同一文件。三层共同守：**Rust**（`registry.open_files`）在同一把 registry 锁里查表 + 登记，拒绝前 `worker.shutdown()`，否则两个 worker 同时写一个 jsonl；**前端去重**（`lib/tabCreate.ts::createTabGuarded`）让同一会话文件的并发创建复用同一 promise/快照（`MAX_WORKERS` 触顶先询问并回收最闲会话），否则第二次请求被 Rust 挡下成红色 toast；**前端开面板**（`EditorArea.openSessionTab`/`ensureTab`）已有同 `tabId` 面板就聚焦返回，已装过的标签不再 `loadTail`（`hydratePage` 会重置该 tab 的消息），否则 `addPanel` 同一 id 两次或双击把转录洗一遍。
 
-**这个不变量由三层共同守，缺一层都会漏**（2026-09-23 两次实测）：
-
-| 层 | 职责 | 漏掉会怎样 |
-|---|---|---|
-| Rust（`registry.open_files`） | 真互斥：在同一把 registry 锁里查表 + 登记，并发调用被串行化 | 两个 worker 同时写一个 jsonl |
-| 前端去重（`lib/tabCreate.ts` 的 `createTabGuarded`） | **幂等**：同一会话文件的并发创建复用同一个 promise / 同一份快照 | 第二次请求被 Rust 挡下 → 用户看到红色 toast「会话文件已被标签页 X 打开」 |
-| 前端开面板（`EditorArea.openSessionTab`） | **幂等**：已有 `params.tabId` 相同的面板就聚焦返回 | 两个调用拿到**同一个快照**，于是 `addPanel` 同一个 id 两次 → `dockview: panel with id session:<uuid> already exists` |
-
-前端的坑在于**时序**：`openSession` 的"已经开着就聚焦"查的是 zustand store，
-而 store 要到 `openSessionTab → ensureTab → addTab` 才更新 —— 也就是
-**整个 `tab_create` IPC 往返期间 store 里都还没有这个标签**。
-两次点击落进同一个窗口就都会去建 worker（双击是最常见的触发方式）。
-所以"查 store 再 await"这种写法**只在 await 之前有效**，跨越 await 的检查必须有 in-flight 表兜。
-第三层是第二次才补上的：去重让两次点击拿到同一个 `tab_id`，而两次都会走到 `addPanel`
-—— 去重只解决了"建两个 worker"，没解决"加两个面板"。同一副作用的后半段还有
-`ensureTab` 里的 `loadTail`（`hydratePage` 会**重置**该标签的消息，双击的第二次会把刚
-渲染的转录白洗一遍），所以那一层也按"装过就不再装"守卫。
-
-Rust 侧拒绝前会 `worker.shutdown()`（`child.kill()`），所以被挡下的那次没有进程泄漏。
-
-**游标（"已见"边界）在后台补**：`get_entries` 不带 `since` 会把整段会话发回来，我们只要
-里面的 `leafId` —— 11 MB 会话实测 74 ms，正好压在"点一下打开会话"那一下上（05 §5.6）。
-现在 `create_tab` 直接返回、`spawn_cursor_init` 在后台补；它只是崩溃恢复的优化
-（`revive_tab` 用它做增量 resync），补上之前崩了就是全量 resync（罕见，且前端按
-`role:timestamp` 去重）。写入判据 `fill_cursor_if_empty` 有单测：**迟到的叶子不许覆盖
-更新的值** —— 游标比"前端已看到的"更新，会让 resync 跳过条目，那是静默丢消息。
+**游标（「已见」边界）在后台补**：`get_entries` 不带 `since` 会把整段会话发回来；`create_tab` 直接返回，`spawn_cursor_init` 在后台取 `leafId` 写入。它只影响崩溃恢复的增量范围（§6.4）；补上之前崩了就是全量 resync（前端按 `role:timestamp` 去重）。写入判据 `fill_cursor_if_empty` 有单测：**迟到的叶子不许覆盖更新的值**——游标比前端已看到的更新会让 resync 跳过条目，属于静默丢消息。
 
 ### 6.4 游标增量同步（恢复与复活）
 
-`get_entries` 支持 `since=<entryId>` 且响应带 `leafId`：
-
-- worker 复活/崩溃重启后：`get_entries(since=lastSeenEntryId)` 一步补齐，并比对 `leafId` 判断活动分支是否移动（协议原文：entry id 是持久游标，跨客户端重启有效）；
-- `since` 不匹配（如文件被外部 fork/裁剪）返回 `success:false` → 降级为全量 `get_entries`。
+`get_entries` 支持 `since=<entryId>` 且响应带 `leafId`：worker 复活/崩溃重启后 `revive_unlocked` 调 `get_entries(since=last_cursor)` 一步补齐；`since` 不匹配（文件被外部 fork/裁剪等）返回 `success:false` → 降级全量 `get_entries`。结果以 `pi:commit` 的 `piggy:resync`（`{type:"piggy:resync", entries, leafId}`）发给前端；前端先撤掉流式/已中断的临时行，再灌 entries。`leafId` 随事件传递，当前前端不据此判断活动分支是否移动。
 
 ## 7. 生命周期与容错语义
 
 ### 7.1 受理 ≠ 完成
 
-`prompt` 响应 `success:true` 仅表示"已受理/已排队/已即时处理"；受理后的失败走事件与消息流，**不会**对同一 id 再发第二条 response（协议原文）。前端不得把 invoke resolve 当作"发送成功且模型已回复"。
+`prompt` 响应 `success:true` 仅表示命令已被受理/排队/即时处理，**不**表示模型工作完成；`data.disposition` 为 `started`/`queued`/`handled`（`handled` 表示被扩展命令或 input handler 消费，不会再起 run）。受理后的失败走事件与消息流，**不会**对同一 id 再发第二条 response。前端不得把 invoke resolve 当作「发送成功且模型已回复」。
 
 ### 7.2 流式中发送的规则
 
-- agent 已在流式中：`prompt` **必须**带 `streamingBehavior`（`steer`/`followUp`），否则协议报错；
-- 扩展命令（`/xxx`）例外：流式中也立即执行（扩展自管 LLM 交互）；
-- `steer`/`follow_up` 命令不能用于扩展命令（协议禁止）。
+- agent 已在流式中：`prompt` **必须**带 `streamingBehavior`（`steer`/`followUp`），否则协议报错；扩展命令（`/xxx`）例外，流式中也立即执行；`steer`/`follow_up` 命令不能用于扩展命令（协议禁止），Piggy 统一经 `prompt{streamingBehavior}` 发送排队消息。
+- 两种投递时机：`steer`（界面「转向」）在当前助手回合的工具调用跑完、**下一次 LLM 调用之前**投递——agent 不停下来，下一个 thought 就看到你的话；`followUp`（界面「追加」）只在 agent **彻底没活**（无更多工具调用、无待投递 steer）时投递——「这一轮干完之后再说的事」。
 
-**两者到底差在哪（2026-09-23 从 pi 自己的类型注释核对，不是推测）**
+**都不是 abort**，真正停下 agent 的是 `abort`（`Esc`）；排队条数与投递粒度由 `steeringMode`/`followUpMode`（`all`/`one-at-a-time`，默认均为后者）控制，Piggy 目前不暴露，沿用 pi 设置/默认值。
 
-pi `AgentSession` 的原文：
+界面手势（Composer）：空闲 `⏎`/`⌘/Ctrl+⏎` 发送；流式中 `⏎`=入队（followUp）、`⌘/Ctrl+⏎`=转向（steer）、`⌘⇧⏎`=追加（followUp）；空草稿 `⌘/Ctrl+⏎`=把队列全部插话；`Esc`=只中断（不动队列）。文案与优先级见 04 §7.3。
 
-| | 投递时机 | 一句话 |
-|---|---|---|
-| `steer`（界面：「转向」） | **"Delivered after the current assistant turn finishes executing its tool calls, before the next LLM call."** | 当前这批工具调用跑完、**下一次 LLM 调用之前**就插进去 → agent 不用停下来，但下一个 thought 就会看到你的话 |
-| `followUp`（界面：「追加」） | **"Delivered only when agent has no more tool calls or steering messages."** | 一直排到 agent **彻底没活**（没有更多工具调用、也没有待投递的 steer）才投递 → 相当于"这一轮干完之后再说的事" |
+### 7.2b 队列的能力边界
 
-两点容易误解：
-- **都不是 abort**。两条都只是排队；真正停下 agent 的是 `abort`（界面 `Esc`）。
-  pi 在 `PromptOptions` 上把 steer 注成 `"steer" (interrupt)`，那个 interrupt 指的是
-  "打断流程、插队"，不是"中断会话"——别和 `Esc` 混为一谈；
-- 排队条数与投递粒度另有 `steeringMode` / `followUpMode`（`all` / `one-at-a-time`）控制，
-  Piggy 目前不暴露（用 pi 默认值）。
-
-界面：Composer 的手势表 —— 流式中 `⏎`=**入队**（followUp，DSH 默认口径）、`⌘/Ctrl+⏎`=转向（steer）、
-`⌘⇧⏎`=追加（followUp，显式）、空草稿 `⌘/Ctrl+⏎`=把队列全部插话、`Esc`=只中断（**不动队列**）。
-文案与优先级见 04 §7.3。
-
-### 7.2b 队列的**能力边界**（2026-10-15 从 pi 源码逐条核实）
-
-这一节的结论直接决定了队列 UI 能长什么样，别再重复试探：
-
-| 事实 | 出处 / 后果 |
+| 事实 | 后果 |
 |---|---|
-| 队列是**两个 `string[]`**（`_steeringMessages` / `_followUpMessages`），`queue_update` 是它们的**全量快照** | `agent-session.ts:394-396`、`:1045-1051`。**没有 id**，pi 自己消费时也按**文本相等** `indexOf`（`:1127/:1133`） |
-| 事件里**没有图片** | 图片只活在 agent 内部队列的 `AgentMessage.content`（`:2266-2274`）。所以"排队中的图片"只能由 Piggy 自己捧着 |
-| **没有任何按条操作** | 33 条 RPC 里跟队列有关的只有 `prompt{streamingBehavior}` / `steer` / `follow_up` / `clear_queue`。改第 N 条 / 删第 N 条 / 插话第 N 条**都不存在** |
-| `clear_queue` 是**破坏性读** | 清空并**返回被清掉的那批**（`:2427-2435`）——pi 唯一能"读出队列内容"的接口，也是"取回"唯一的手法 |
-| `abort` **不清队列** | `rpc-mode.ts:426-429` 只调 `session.abort()`；剩下的会在下一次 run 开头被投递。pi 的 TUI"Esc 后回填编辑器"是**客户端行为**（`interactive-mode.ts:4754-4780`） |
-| 队列**不落盘** | `session-manager.ts` 的条目类型里没有队列；`pi -c` 恢复出来必然是空的 |
-| 插件注入的行**看不见但清得掉** | `pi.sendMessage({deliverAs})` 走 agent 队列、不碰镜像（`:2331-2338`）→ `queue_update` 与 `pendingMessageCount` 都不含它们，而 `clear_queue` 会把它们一起清 |
-| `steeringMode` / `followUpMode` 默认 `one-at-a-time` | 一个步进边界只 drain 一条（`agent.ts:143-174`） |
-
-**由此推出的唯一可行设计**（Piggy 的落地见 04 §7.3）：pi 的队列当权威、Piggy 侧维护影子
-（补 id / 图片 / 归属），"取回"落成"把这一条和它后面的尾巴一起 `clear_queue` 出来、
-缓存在本地，改完再按原序放回"。
+| 队列镜像只有文本：**两个 `string[]`**（`_steeringMessages`/`_followUpMessages`），`queue_update` 是**全量快照** | 没有 id，也**没有图片**（图片只活在 agent 内部队列的 `AgentMessage.content`，排队图片只能由 Piggy 自己捧着）；pi 自己消费时按**文本相等** `indexOf` |
+| **没有任何按条操作**；`clear_queue` 是**破坏性读** | 与队列有关的 RPC 只有 `prompt{streamingBehavior}`/`steer`/`follow_up`/`clear_queue`；改/删/插第 N 条都不存在，而 `clear_queue` 清空并返回被清掉的那批，是「读出队列内容/取回」唯一手法 |
+| `abort` **不清队列**；队列**不落盘** | `abort` 只中止当前运行（并中止重试/压缩/分支摘要），剩余队列在下次 run 开头投递（pi TUI 的「Esc 后回填编辑器」是客户端行为）；`session-manager` 条目类型里没有队列，`pi -c` 恢复出来必然是空的 |
+| 插件注入的行**看不见但清得掉** | `pi.sendMessage({deliverAs})` 走 agent 队列、不碰镜像 → `queue_update` 与 `pendingMessageCount` 都不含它们，而 `clear_queue` 会把 agent 队列一起清 |
+**由此推出的设计**：pi 队列当权威、Piggy 侧维护影子（补稳定 id/图片/归属），「取回」=把这一条和它后面的尾巴一起 `clear_queue` 出来、缓存在本地，改完再按原序放回（04 §7.3）。
 
 ### 7.3 Esc 中断流
 
-`abort`（响应到达 = 已 idle）。**不要**再顺手 `clear_queue`：队列有自己的一行行 UI
-（可编辑/取回/插话），中断就只是中断。pi 的 `abort` 本来也不清队列，二者绑死会让
-"我只是想让它停下来"变成"我的排队消息没了"（老实现就这么干的，04 §7.3 记了原因）。
-
-两个入口是**同一个动作**：`Esc` / `⌘.` 与输入卡那粒主键（运行中 + 草稿为空时它是停止键，
-`data-send-mode="stop"`，见 04 §7.3）。`abort` 之后 pi 会推 `agent_settled{aborted:true}`，
-`streaming` 随之归假、主键回到灰色发送键 —— 不要在前端自己提前改状态。
+`abort`（响应到达 = 已 idle）**不清队列**：队列有自己的一行行 UI（编辑/取回/插话），中断就只是中断。两个入口是同一动作：`Esc`（Composer 内）与输入卡主键（运行中 + 草稿为空时变成停止键，`data-send-mode="stop"`，04 §7.3）。`abort` 后 pi 推 `agent_settled{aborted:true}`，前端据此把 `streaming` 归假、把未落地的流式行标「已中止」并恢复主键；不要在前端提前改状态。
 
 ### 7.4 新会话/切换/分叉可被扩展取消
 
-`new_session` / `switch_session` / `fork` / `clone` 响应带 `data.cancelled`：为 true 时 UI 回滚 tab 状态（扩展 `session_before_switch`/`session_before_fork` 处理器否决了操作）。
+`new_session`/`switch_session`/`fork`/`clone` 的成功响应仍可能带 `data.cancelled:true`（扩展在 `session_before_switch`/`session_before_fork` 处理器中否决）。Piggy 当前只有 `switch_session` 被复活路径调用，且不检查 `cancelled`（随后以 `get_state` 的实际会话为准）；新建/打开会话走 `--session` 启动参数；`fork`/`clone` 没有 UI 入口。
 
 ### 7.5 崩溃、退出与恢复
 
-- 会话文件由 pi 写盘（时机见 §6.1 懒落盘）：worker 崩溃不损坏文件；恢复 = respawn + `switch_session` + 游标补齐（§6.4）；
-- **stdin EOF、SIGTERM、SIGHUP 都会触发 pi 的有序关闭**（pi 1.5+ 的 `docs/rpc.md`；2026-12-15 在 pi 1.10.0 上实测：`stdin.end()` 后进程约 28ms 内 exit 0）。1.10.0 起关闭会**等挂起工作收尾**（dispose 完成前不退），已开始的关闭不被一次 EOF/信号打断，只有第二个信号强制退出。Piggy 仍走显式 shutdown（`abort` 2s 宽限 → kill）以控制时序；**M0（0.86.1）"pi 不随 EOF 退出"的记录已过期**；
-- 正在流式中的生成会丢失（预期行为，UI 明示）；
-- 应用退出走 01 §2.3 的优雅停机序列。
+- 会话文件由 pi 写盘（时机见 §6.1）；worker 崩溃不损坏文件；恢复 = respawn +（必要时）`switch_session` + 游标补齐（§6.4）；正在流式中的生成会丢失（预期行为，UI 明示）。
+- **崩溃 watcher**：worker 进入 `Crashed` 且非主动关闭 → 按 `1s << attempt` 退避（封顶 8s）自动 `revive_unlocked`，**每集最多 3 次**；同一 worker 存活超过 10 分钟视为稳定、预算重置；超限发 `pi:state{gaveUp:true}`，界面显示「worker 反复崩溃，已停止自动重启」，watcher 继续守着该 tab，等手动复活/关闭后重新订阅。休眠、切档、关闭属于 `deliberate`，不触发自动复活。
+- **复活路径**：锁外 spawn → 握手 → 若 `get_state.sessionFile` 与目标不一致则 `switch_session` → `get_entries(since=last_cursor)`（失败降级全量）→ 锁内记账，发 `piggy:resync` 与 `pi:state{revived:true, attempt}`；任一步失败都收掉新进程树。
+- **worker 退出通知**：`run_reader` 发 `pi:state:{tab}`，含 `state: crashed|stopped`、`exitCode`、`stderrTail`（最后一行）；前端落地挂起流式行、清空待答提问、把 stderrTail 翻成扩展错误提示（含工具名冲突的处理建议）。`pi_stderr_tail` 可读完整尾部（256 行环形缓冲）。
+- **关闭语义**：pi 1.10.0 中 stdin EOF、SIGTERM、SIGHUP 都会触发**有序关闭**（dispose 并等待挂起工作收尾；已开始的关闭不被一次 EOF/信号打断，第二个信号立即退出）。Piggy 仍走显式 shutdown 控制时序：置 `Stopped` → `abort`（2s 宽限）→ 杀进程树（Windows `taskkill /PID <pid> /T /F`）→ `child.kill()` → `wait`；窗口销毁时 `lib.rs` 的 `on_window_event` 对所有 tab 调 `close_tab` 完成同一流程。
 
 ### 7.6 背压
 
-- pi stdout 读取循环 → `codec` → `router` 全部有界通道（默认 1024 条）；满时**阻塞读**（让 OS 管道缓冲自然反压 pi），绝不丢事件；
-- coalescer 合帧本身是削峰器：文本 delta 可从每秒数千条合并到 ≤60 帧（05 §3.2）。
+- pi 要求客户端**持续读 stdout**：停止读取会写满管道并反压 pi。Rust reader 在独立 task 中按 64 KiB 块持续读取，单行多大都完整处理（JSONL 分帧器无行长上限），**不丢事件**；
+- stdin 写侧有界（容量 64 的 mpsc + 单写者），满时写侧等待；
+- 合帧器把 token 级 delta 合并到 ≤60Hz（16ms 窗口）再发给 webview，是主要削峰层；`pi:commit` 逐条直发。
 
 ## 8. Extension UI 子协议（弹窗路由）
 
-两类方法（协议原文）：
+两类方法（pi `rpc-extension-ui.md`）：**Dialog**（`select`/`confirm`/`input`/`editor`）阻塞等待 `extension_ui_response`，带 `timeout` 的由 pi 侧自动超时，GUI 不必自己计时；**Fire-and-forget**（`notify`/`setStatus`/`setWidget`/`setTitle`/`set_editor_text`）无需响应。
 
-- **Dialog**（`select`/`confirm`/`input`/`editor`）：阻塞等待 GUI 回 `extension_ui_response`；带 `timeout` 的由 pi 侧自动超时默认值，**GUI 不必自己计时**；
-- **Fire-and-forget**（`notify`/`setStatus`/`setWidget`/`setTitle`/`set_editor_text`）：无需响应。
+Rust 把 `extension_ui_request` 原样走 `pi:ui-req:{tab}`；前端 `features/dialogs/DialogRouter.tsx` 路由：
 
-Rust 把 `extension_ui_request` 原样转发前端；前端 `features/dialogs` 路由：
+| method | 当前 UI / 处理 |
+|---|---|
+| `select` / `confirm` / `input` / `editor` | 四类 antd Modal：select 选项按钮（`pi-ask` 提问卡先被 `questions` store 截获）、confirm 确认、input 单行、editor 多行（带 `prefill`）；响应分别为 `value` 或 `confirmed:true`/`confirmed:false`，取消一律 `cancelled:true` |
+| `notify` | 右栏「通知」视图（历史 + 未读点；打开视图即全部已读）；`notifyType` 映射 `info/warning/error`（另兼容 `success`） |
+| `set_editor_text` | 带 `PIGGY:1:` 前缀的载荷被 Fleet 桥接截获为数据面（06 §4.2）；其余文本当前只记 debug 日志 |
+| `setStatus` / `setWidget` / `setTitle` | 透传到前端后当前只记 debug 日志；`stores/ui` 预留 `statusSlots`/`widgets` 槽位，尚未接线 |
 
-| method | UI | 响应 |
-|---|---|---|
-| `select` | antd Modal + 列表（键盘可选） | `value` / `cancelled:true` |
-| `confirm` | antd Modal.confirm | `confirmed` / `cancelled:true` |
-| `input` | Modal + Input | `value` / `cancelled` |
-| `editor` | Modal + 多行编辑器 | `value` / `cancelled` |
-| `notify` | 右栏「通知」视图（历史 + 未读点；打开视图即全部已读） | 无 |
-| `setStatus` | 状态栏 key→text 槽位 | 无 |
-| `setWidget` | composer 上/下小部件面板（`aboveEditor`/`belowEditor`，字符串行） | 无 |
-| `setTitle` | 窗口标题 | 无 |
-| `set_editor_text` | composer 预填 | 无 |
+- Dialog 经 `stores/dialogs` 的全局串行队列一次只渲染一个 Modal；**响应写回**必须经 `ui_reply` → Rust 写入对应 worker 的 stdin（同一单写者）。当前 `DialogRouter` 用活动 tab 发 `ui_reply`，后台 tab 的弹窗存在回错 worker 的风险（15 §4.1）。`ui_reply` **只认活着的 worker**，不按需复活：回答已不存在的提问会报「会话已经不在了」，避免新进程静默忽略。协议还列出 RPC 模式下退化/不支持的 UI 方法（`custom()` 恒 `undefined`、`onTerminalInput()` no-op、`setTheme()` 失败等）；piggy-bridge 与捆绑插件（06 §4）必须遵守 `ctx.mode === "rpc"`、`ctx.hasUI === true`，只用上表能力。
 
-**响应写回**必须经 Rust 写入该 worker 的 stdin（同一单写者通道）。同一 worker 同时只按序处理弹窗（排队渲染，防 Modal 叠加）。
+## 9. 契约测试清单
 
-另注意协议列出 RPC 模式下退化/不支持的 UI 方法（`custom()` 恒 undefined 等）——piggy-bridge 扩展（06 §4）设计时必须遵守：`ctx.mode === "rpc"`、`ctx.hasUI === true`，仅使用上表能力。
-
-## 9. 契约测试清单【M0 已实测 ✅ 2026-09-22，pi 0.86.1 / macOS；C12–C14 于 2026-09-23 补测，pi 0.87.1 + pi-subagents 0.70.1；**2026-10-22 在 pi 1.4.0 上重跑全绿 16/16**；**2026-11-07 在 pi 1.5.0 上重跑同样 16/16**；**2026-12-15 在 pi 1.10.0 上重跑同样 16/16**（本机 pi-subagents 0.90.0；与 1.2.0 时代的 16 条相同；C11 未实现，C16 预热 worker 复用已随该功能一起删除，见 docs/05 §5.7）】
-
-实现：`src-tauri/tests/contract.rs`（`pnpm test:contract`）。结论已回填下表；C11 留待 M1。
+实现：`apps/desktop/src-tauri/tests/contract.rs`（`pnpm test:contract`，对 PATH 上的真实 pi 跑；需已配置 provider）。当前基线 **pi 1.10.0，16/16 全绿**；16 条 = C1–C10 + C12–C15 + 2 条 E2E（`e2e_streaming_pipeline`：真实 prompt → 合帧 → `message_end` → `agent_settled`；`e2e_crash_recovery`：强杀 worker → Crashed → respawn + `switch_session` + 游标增量）。C2 在非 Windows 跳过；C11 未实现；C16 已随预热 worker 删除，不存在该用例。
 
 | # | 验证项 | 结论 |
 |---|---|---|
-| C1 | `--session <path\|id>` 启动参数 | ✅ 生效：`get_state.sessionFile` 与传入 path 一致，无需 switch_session 兑底 |
-| C2 | Windows spawn 方式 | ⏸ 非 Windows 跳过，留待 Windows CI |
-| C3 | response 是否回显请求 id | ✅ 总是原样回显（发 string 回 string）；Piggy 恒带 id 规避歧义 |
-| C4 | 同一会话文件双开 | ⚠️ 第二进程 `switch_session` 成功且双方均可写（pi 不互斥）——Piggy 维持自身 registry 互斥 + mtime 警示（02 §6.3） |
-| C5 | `get_entries.since` 游标 | ✅ 跨客户端重启增量可见（文件重读语义）；**非**跨进程实时可见；非法 since 返回 `success:false`（"Entry not found"） |
-| C6 | `--no-session` 的 get_state | ✅ `sessionFile: null`，但 `sessionId` 仍存在（用 UUID） |
-| C7 | >1MB 单事件管道 | ✅ 正常：`bash_execution_update` 分片流式（23 片/1.5MB），响应 `truncated:true` + `fullOutputPath` |
-| C8 | `export_html` 默认路径 | ✅ 返回**相对路径** `pi-session-<ts>_<id>.html`（cwd 相对）；GUI 需解析为绝对路径 |
-| C9 | `prompt.images` | ✅ 受理成功（anthropic-messages 兼容 provider 实测） |
-| C10 | idle 状态 abort | ✅ 立即 success（data=null） |
-| C11 | 就地分支导航 RPC 入口 | ⏳ M1（04 §4.5） |
-| C12 | `-e piggy-bridge.js` + `/piggy:status` 数据面 | ✅ 实测（0.70.1、**0.71.0**、**0.90.0** 各一轮）：载荷经 `extension_ui_request{method:set_editor_text, text:"PIGGY:1:{…}"}` 回传，`ok:true` + 真实 `fleet`/`asyncSnapshot`；`setWidget`(widgetKey=`piggy-fleet`) 与 `notify` 同时到达；**扩展命令不消耗 token**（无 message_start/agent_start） |
-| C13 | 无 pi-subagents 时 bridge 降级 | ✅ 实测：`PI_CODING_AGENT_DIR` 指向空目录 → `{kind:"status",ok:false,error:"pi-subagents 未安装"}`；顺带证明 pi 在**无凭据的空配置**下仍能启动 RPC 并执行扩展命令 |
-| C14 | A 层 lane 机制（DAG/settle/结果收集） | ✅ 实测两 lane DAG：a settle 后 b 才就绪 → `{upstream}` 注入 a 的真实输出 → b 回复 BRAVO-OK → run 转 Done。**顺带修掉一个真 bug**：`get_messages` 的 data 是 `{"messages":[…]}` 而非裸数组，旧的 `last_assistant_text` 只认裸数组 → 每条 lane 结果恒为空、下游永远"(无输出)"（docs/15 规矩 15） |
+| C1 | `--session <path\|id>` 启动参数 | ✅ 生效：`get_state.sessionFile` 与传入 path 一致，无需 spawn 后 `switch_session` |
+| C2 | Windows spawn 方式 | ⏸ 非 Windows 跳过 |
+| C3 | response 是否回显请求 id | ✅ 字符串 id 原样回显；无 id 响应不进事件通道，Piggy 恒带 id |
+| C4 | 同一会话文件双开 | pi 不互斥：第二进程 `switch_session` 成功且双方均可写；Piggy 只做自身 registry 互斥（§6.3） |
+| C5 | `get_entries.since` 游标 | ✅ 跨客户端重启（文件重读）增量可见；**非**跨进程实时可见；非法 `since` 返回 `success:false` |
+| C6 | `--no-session` 的 get_state | ✅ `sessionFile: null`，`sessionId` 仍存在（UUID） |
+| C7 | >1MB 单事件管道 | ✅ 正常：`bash_execution_update` 分片流式，响应可带 `truncated:true` + `fullOutputPath` |
+| C8 | `export_html` 默认路径 | ✅ 返回 cwd 相对的 `pi-session-<ts>_<id>.html` 文件名；Piggy 不传 `outputPath` |
+| C9 | `prompt.images` | ✅ 受理成功（随后 abort，最小消耗） |
+| C10 | idle 状态 abort | ✅ 立即 success（`data` 为空） |
+| C11 | 就地分支导航 RPC 入口 | 未实现：协议没有就地切分支入口 |
+| C12 | `-e piggy-bridge.js` + `/piggy:status` 数据面 | ✅ 载荷经 `extension_ui_request{method:set_editor_text, text:"PIGGY:1:{…}"}` 回传；`setWidget`/`notify` 同时到达；扩展命令不消耗 token。pi-subagents 在线时 `ok:true` + 舰队数据，未装时 `ok:false` + `error` 含「未安装」 |
+| C13 | 无 pi-subagents 时 bridge 降级 | ✅ `PI_CODING_AGENT_DIR` 指向空目录 → `{kind:"status",ok:false,error:"pi-subagents 未安装"}`；同时证明 pi 在**无凭据的空配置**下仍能启动 RPC 并执行扩展命令 |
+| C14 | A 层 lane 机制（DAG/settle/结果收集） | ✅ 两 lane DAG：a settle 后 b 才就绪 → `{upstream}` 注入 a 的真实输出 → b 回复 BRAVO-OK → run 转 Done；`get_messages` 的 `{"messages":[…]}` 形状也被锁住 |
+| C15 | 建 tab 不持 registry 锁握手 | ✅ 建 tab 期间反复抢锁，最久一次等待断言 < 300ms |
 
-> M3 的 B 层另有两项真机往返（不在这份 M0 契约清单里，记在 docs/09 §5.2 与 docs/18 §4）：
-> `/piggy:spawn` → 子代理真跑到 `complete`；`/piggy:steer` → 回执 `delivered`（pi-subagents 记录 `requested:1, delivered:1`）。
-
-实测额外发现的协议事实（已回填正文）：
-
-- **会话文件懒落盘**（§6.1）：session 文件路径在 spawn 后即分配，但**首个 LLM 回合完成才写盘**；bash-only 追加只进内存。依赖文件存在性的功能（列表扫描/互斥/恢复）必须容忍“已分配未落盘”状态；
-- **stdin EOF / SIGTERM / SIGHUP 触发有序关闭**（§7.5；pi 1.10.0 实测；1.10 会等挂起的收尾再退）：宿主被强杀时管道 EOF 也会让 pi 自行退出，但 Piggy 仍显式 shutdown 全部 worker（lib.rs `on_window_event`）以保证顺序；
-- **`new_session` / `switch_session` / `fork` / `clone` 的响应与事件顺序**（pi 1.6.0 起）：RPC 模式在 `session_start` 处理器之前就订阅了事件，所以扩展在 `session_start` 里 append 的条目（`entry_appended`）现在也会送到客户端；同时 `new_session` 等命令内部不再二次 `rebindSession`（由 runtimeHost 回调统一处理）。Piggy 的 `trajectory` 已忽略未知/重复条目，`messages` 忽略 `entry_appended`；
-- **诊断信息走 stderr**：会话切换/新建时若 `models.json` 等有警告，pi 写到 stderr（不再混进 RPC 的 stdout）；Piggy 的 stderr 环形缓冲只用于崩溃诊断，不受影响；
-- `message_end` 对 **system** 角色消息也会发出（前端跳过渲染）；
-- 事件序列实测（一次工具回合）：`agent_start → (turn_start → message_start/end ×N → tool_execution_* → turn_end)×2 → agent_end → agent_settled`，user/toolResult/system 均走 message_start/end；
-- **`get_messages` 的 data 是 `{"messages":[…]}`**（不是裸数组），`/piggy:*` 之外的所有消费方都要按这个形状读（C14 实测踩到）。
+契约测试顺带确认：RPC 模式在 `session_start` 处理器之前就订阅事件，扩展在 `session_start` 里 `appendEntry` 的条目也会送达，且 `new_session` 等命令内部不再二次 rebind；诊断走 stderr；一次工具回合的事件顺序为 `agent_start → (turn_start → message_start/end ×N → tool_execution_* → turn_end)×2 → agent_end → agent_settled`。
 
 ## 10. 错误处理矩阵
 
 | 错误源 | 表现 | Piggy 行为 |
 |---|---|---|
-| 命令失败 | `response.success:false` + `error` | invoke 透传给 UI，antd message 呈现 |
-| stdin 解析失败 | `command:"parse"` 响应 | 视为 bug：日志 + 遥测自留（不上报） |
-| worker 崩溃 | 管道 EOF / 非零退出 | 01 §2.3 状态机；stderr 尾部展示 |
-| spawn 失败 | 立即错误 | 引导页（§2.1） |
-| 事件解析失败 | 单行 JSON 非法 | 计数 + 原始行留存日志，不中断流【pi 保证合法 JSONL，防御性处理】 |
-| 契约版本不符 | `pi --version` 低于锚点 | **当前不阻断**（只显示版本；见 §2.1 的说明）。真出问题时的第一现场是 `pi:state` 事件里的 `stderrTail`，它会作为会话内一行显示出来 |
+| 命令失败 / malformed JSON | `response.success:false` + `error`；或 pi 返回无 `id` 的 `command:"parse"` 响应 | `request_checked` 转 `Err`，IPC 透传给 UI，antd message 呈现；无 `id` 的 parse 响应因只按 `id` 路由而被忽略，出现即视为 bug |
+| worker 崩溃 | 管道 EOF / 非零退出 | 置 `Crashed` → 发 `pi:state`（含 `exitCode`/`stderrTail`）→ 自动复活（≤3 次/集）；界面落地挂起流式行并展示 stderr 提示 |
+| spawn 失败 | `PI_BINARY_MISSING` / `GUARD_SCRIPT_MISSING` / `SUBAGENT_*_MISSING` / `PERMISSION_FILE_WRITE_FAILED` 等 | 透传可操作错误；`PI_BINARY_MISSING` 先重走发现链重试一次；启动期无 pi 显示错误横幅 |
+| 会话 cwd 不存在 | `SESSION_CWD_MISSING` | 拒绝建 tab，提示目录不存在（不静默回退主目录） |
+| 事件解析失败 | 单行 JSON 非法 | 发 `pi:log:{tab}`（`kind:"parse_error"`，前 500 字符），不中断流；当前前端未订阅该通道，仅作诊断日志 |
+| 打开/回答已失效的弹窗 | worker 已崩溃/休眠/关闭 | `ui_reply` 返回「这个提问所属的会话已经不在了」，不拉起新 worker；前端在 worker 崩溃/落定时清空待答卡片 |
+| 版本/自定义 pi 不兼容 | 命令超时、spawn 失败或 pi 启动即退出 | 没有版本门禁（§2.1）；第一现场是 `pi:state.stderrTail` 与 `pi_stderr_tail`（会话内展示或开发者日志） |

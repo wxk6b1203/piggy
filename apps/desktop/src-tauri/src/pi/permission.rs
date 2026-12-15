@@ -1,4 +1,4 @@
-//! 权限档位（docs/11 §2.2 的落地）：pi **没有**权限模型，只有「工具白名单 + 扩展钩子」两个原语，
+//! 权限档位（docs/17 §1 的落地）：pi **没有**权限模型，只有「工具白名单 + 扩展钩子」两个原语，
 //! 因此档位由这两件事组合而成，且都必须在 **spawn 时**决定（`--tools` / `-e` 都是 CLI 参数，
 //! RPC 没有运行期改工具的接口——见 packages/coding-agent/src/modes/rpc/rpc-mode.ts 的 case 列表）。
 //!
@@ -73,7 +73,7 @@ impl PermissionMode {
 
     /// 运行期"声明给模型的工具集"：`None` = 不限制（完全权限）。
     ///
-    /// 与 [`Self::tool_allowlist`] 的分工（docs/17 §2.1）：
+    /// 与 [`Self::tool_allowlist`] 的分工（docs/17 §1）：
     /// - `tool_allowlist` 是**历史**的 spawn 期白名单，仍被 bridge 用来推导子代理 ceiling；
     /// - 这里算的是 `pi.setActiveTools()` 的入参 —— 含注入插件申报的工具与委派工具。
     ///
@@ -127,7 +127,7 @@ pub fn active_tools_for(
     mode.runtime_tools(&extra)
 }
 
-/* ---------------- 运行期档位文件（docs/17 §2.1） ---------------- */
+/* ---------------- 运行期档位文件（docs/17 §1） ---------------- */
 
 /// 档位文件的内容：`all` 为真时守卫**不调用** `setActiveTools`（保持 pi 默认全集）。
 ///

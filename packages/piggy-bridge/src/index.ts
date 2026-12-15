@@ -716,12 +716,11 @@ export default function piggyBridge(pi: ExtensionAPI): void {
   // 子代理委派开关（docs/06 §6）：开关打开时替模型把 `subagent` 激活，
   // 免掉"先调 subagents_enable"那一轮。
   //
-  // ⚠️ 生效时机（真机实测，别想当然）：`before_agent_start` 的
-  // `event.systemPromptOptions.selectedTools` 在我们这个 handler 跑之前**就已经取好快照**，
-  // 所以本轮请求的工具表不会因为这次 setActiveTools 而改变 —— **从第二轮起才有 `subagent`**。
-  // 第一轮由策略文件里写明的 `subagents_enable` 兜底（那条路工具一直在）。
-  // 曾试过更早的 `session_start` 与扩展工厂体：前者同样早于快照、后者直接抛
-  // "Extension runtime not initialized"，都不能让第一轮就带上。
+  // 生效时机（pi 1.10 源码核对）：`before_agent_start` 里调 `setActiveTools` 会更新
+  // live loadout，**当前这一轮请求**即使用新工具集。策略文件仍写明 `subagents_enable`
+  // 作为兜底（provider 不能中途加工具、或未走自动激活路径时使用）。
+  // 不能更早到 `session_start` / 扩展工厂体：前者早于工具快照，后者会抛
+  // "Extension runtime not initialized"。
   let warnedUnavailable = false;
   const onAgentStart = (_event: unknown, ctx: ExtensionContext): void => {
     if (process.env[DELEGATION_ENV] !== '1') return;

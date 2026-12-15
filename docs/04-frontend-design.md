@@ -5,730 +5,425 @@
 "分帧"在前端有两层含义，本文统一定义并给出机制：
 
 1. **协议分帧**：Rust 合帧器把 token 级 delta 合并为 ≤60Hz 的帧（02 §5、05 §3.2）——控制事件到达率；
-2. **渲染分帧**：前端把每帧的呈现工作组织成"瞬态直写 + 边界提交"两通道，任何一帧的工作量都有上界，与会话长度、输出速率解耦。
+2. **渲染分帧**：帧只写 `messagesStore` 里**流式那一行**的 `live` 槽位（不触碰 React state），由 `pi:commit` 负责边界与结构提交；任何一帧的工作量都有上界，与会话长度、输出速率解耦。
 
 ## 1. 工作区（Workspace）与布局设计
 
-布局采用 VS Code 验证过的"双视图轨 + 主编辑区 + 底部面板"心智模型（概念复用见 10 §3.1），但内容换血：编辑区放的是**会话**而不是文件。
+布局采用"双视图轨 + 主编辑区 + 底部面板"的心智模型，但编辑区放的是**会话**而不是文件；窗口没有自绘标题栏，也没有横贯底部的状态栏（窗口级状态行在 Composer 下方的 dock，§1.2）。
 
 ### 1.1 布局骨架
 
 ```
-┌─┬────────────┬─────────────────────────────────┬─┬────────────┐
-│L│ 左侧栏(可折叠) │ 主工作区 Editor Area              │R│ 右侧栏(可折叠) │
-│轨│ 视图:       │ ┌Tab─────────────────────────┐  │轨│ 视图:       │
-│ │ ·会话 ◀默认  │ │ 会话A ●│会话B│设置│预览✦   │  │ │ ·文件       │
-│ │ ·Fleet     │ ├─────────────────────────┤  │ │ ·变更       │
-│ │ ·搜索       │ │                           │  │ │ ·子代理     │
-│ │ ·资源(M4)   │ │   每个 viewType 一个工作面   │  │ │ ·会话树     │
-│ │            │ │                           │  │ │ ·统计       │
-│ │            │ │                           │  │ │ ·Widgets    │
-│ │            ├─────────────────────────┤  │ │  (extension) │
-│ │            │ 底部面板：终端 · 输出         │  │ │            │
-└─┴────────────┴─────────────────────────────┴─┴────────────┘
-│ 状态栏：worker · 模型 · thinking · 上下水位 · 成本 · setStatus · 布局开关 │
-└─────────────────────────────────────────────────────────────────────┘
+┌──────────┬──────────────────────────────────────────────┬──────────┐
+│ 左侧栏    │ 编辑区（dockview）                             │ 右侧栏    │
+│ 品牌行    │ ┌ Tab: 会话A ● │ 会话B │ 设置 │ ✦ 预览 ┐       │ 内容      │
+│ 新会话    │ ├──────────────────────────────────────────────┤ │ 文件/统计 │
+│ 搜索      │ │ SessionWorkspace                             │ │ 通知      │
+│ 工作区分组 │ │  SessionHead · 对话|轨迹                      │ │（折叠时   │
+│ 会话列表  │ │  Transcript + RunningStatus + TurnRail        │ │ 只剩 40px │
+│          │ │  TodoPanel / QueueDock + Composer + 状态行 dock │ │ 图标轨）   │
+│ 设置      │ ├──────────────────────────────────────────────┤ │          │
+│          │ │ BottomPanel：终端 | bash（默认收起）           │ │          │
+└──────────┴──────────────────────────────────────────────┴──────────┘
+折叠左侧栏时保留 56px SidebarRail（品牌标 / 新建 / 设置）；右侧 40px 图标轨常驻。
 ```
 
 ### 1.2 区域定义
 
-| 区域 | 默认 | 内容 | 折叠语义 |
+| 区域 | 默认与几何 | 内容 | 折叠语义与入口 |
 |---|---|---|---|
-| 左视图轨（L） | **只在折叠态出现** | 侧栏折叠后留下的 **56px 图标轨**：品牌标（点击=展开，hover 换成面板图标）+ 新建会话 + 设置。**它是折叠态唯一的出口**，绝不能省 | 取值抄 docs/12 §1.5 的 `SIDEBAR_COLLAPSED = 56`（24px 图标列 + 左右各 16px）。**没有"常驻左轨"这回事**（2026-09-24 决定）：本行原先计划过一条 44px 常驻图标轨（VS Code 活动栏语义），但 DSH `ui-layout/src/client/AppFrame.tsx:183-186` 写明 *neither platform keeps an icon rail* —— 折叠后的重开控件走标题栏（macOS 的 `shell.leading` 座位 / Windows 的 caption 行）。而且左栏只有一个视图（会话列表），轨道上没有可切的东西。**已从计划里删除**，见 docs/15 §4 |
-| 左侧栏 | 展开·会话视图 | 见 §1.5 | `Cmd+B` 切换 |
-| 主工作区 | — | tab 组（M1 单组；M3 split groups，§1.8）；**一个面板都没有时显示空态占位**（<EmptyEditor/>：水印 + 基础快捷键 + 中央入口，仿 VS Code 的空编辑组） | 不可折叠（专注模式除外） |
-| 底部面板 | 收起 | 终端（xterm.js）/ 输出（日志） | `Cmd+J` 切换；终端 `Ctrl+\`` 直达 |
-| 右视图轨（R） | **常驻**（展开态与折叠态都在） | 右侧栏视图切换（文件 / 统计 / 通知 / Fleet）+ **开合开关**（顶上第一颗：展开时是「收起右栏」，折叠时是「展开右栏」）。**它是右栏折叠态唯一的出口**，所以折叠时绝不能不剩它；通知入口带**未读圆点**（`--pg-accent`，亮/暗主题跟随 token） | `Cmd+\` 切换；**与左轨不同**：左轨只在折叠态出现，右轨两侧都在（右栏视图只有一个宿主，轨道就是它的把手） |
-| 右侧栏 | **展开**（可折叠，与左栏一视同仁） | 见 §1.6 | `Cmd+\` 切换（2026-10-14 落地）。折叠 = **内容卸载、图标轨留下**：面板收成 40px（= `.pg-rightrail` 的宽度），里面正好只剩那条轨；拖动 sash 越过折叠阈值同样能收 / 能展 |
-| 状态栏 | 常驻 | 见上图 | 不可折叠 |
+| 左视图轨（`SidebarRail`） | **仅在左侧栏折叠态出现**；宽 **56px**（24px 图标列 + 左右各 16px） | 品牌标（点击展开，hover 换成面板图标）+ 新建会话 + 底部设置 | 左侧栏折叠态唯一的展开出口；没有常驻左轨（左栏只有会话视图，轨道上没有可切换的东西） |
+| 左侧栏 | **展开**；Panel `defaultSize=20%` / `min=13%` / `max=38%` | 见 §1.5 | `Cmd+B`、品牌行「收起侧栏」；折叠 = 整条 Panel 卸载、`SidebarRail` 出现 |
+| 主工作区 | dockview（tab 组 / split / 拖拽）；Panel `minSize=40%` | tab 面（§1.3）与 tab 内容；**零面板时**显示 `<EmptyEditor/>`（水印 + 基础快捷键 + 中央入口，动作与键位来自命令注册表） | 不可折叠 |
+| 底部面板 | 默认**收起**；打开时 `defaultSize=35%` / `min=12%` / `max=75%` | `BottomPanel` 两个 pane：**终端**（默认，xterm.js + PTY）/ **bash**（pi 的 bash 工具） | `Ctrl+\``（终端）、`Cmd+J`（bash）、会话头部终端图标；关闭 = 面板卸载并回收 PTY（§1.7） |
+| 右视图轨（`.pg-rightrail`） | **常驻**（展开与折叠都在）；宽 **40px** | 开合开关、文件、统计、通知（未读圆点 `--pg-accent`）；Fleet 入口由 `SHOW_FLEET_ENTRY=false` 隐藏 | 右栏折叠态唯一的出口；与左轨不同，右轨两侧都在 |
+| 右侧栏 | **展开**；Panel `defaultSize=18%` / `min=13%` / `max=34%`；`collapsible`，`collapsedSize = collapsedThreshold = 40` | 见 §1.6 | `Cmd+\`、轨顶开关、命令面板；折叠 = **内容卸载**、只留 40px 轨；拖 sash 越过阈值同样能收/展，`onResize` 回写 `stores/ui.ts` 的 `rightpanelOpen` |
+| 状态行 | 无横贯底部状态栏 | `SessionStatusLine`（轮/步、tok/s、总 tok、缓存命中、成本）+ `ContextMeter`（上下文环）在 Composer 卡**下方** dock | 不可折叠 |
+| 应用级 banner | 顶部一条 | 只给应用级事件（启动失败可点重试、worker 反复崩溃） | 会话级状态不进 banner（§2.1.2） |
 
-深浅色主题跟随系统；主题变量经 CSS custom properties 下发（antd v6 默认 CSS 变量模式 + 自研渲染器共用一套 token，§6）。
+主题：`useUi.theme`（`pg.theme` 持久化）驱动根元素 `data-theme`、antd algorithm 与 `--pg-*` 变量，详见 §6。启动时 `boot_reset` 先收割上一 JS 上下文的孤儿 worker，再按 `layout_load` 恢复会话面板；没有会话面板时创建首屏会话，布局损坏/缺失时开 `welcome`。
+
+worker 状态不单独占一条状态栏：忙碌体现在标签徽标 `●` 与转录末尾的 `RunningStatus`；崩溃/休眠的收尾走 `interruptTurn`（§2.1.5）；启动失败与反复崩溃落到应用级 banner 与会话内的扩展报错行。
 
 ### 1.3 Tab 模型（主工作区的组织单元）
 
-**tab 类型**：
-
 | 类型 | 标记 | 生命周期 | 示例 |
 |---|---|---|---|
-| 会话 tab | — | 显式关闭；关闭 = worker 立即优雅回收（不同于空闲回收） | 对话 |
-| 预览 tab | ✦（斜体） | **单实例可替换**：下一次同类预览覆盖它；编辑/双击→固定为普通 tab（VS Code preview 语义，10 §3.4） | 文件预览、diff 预览、会话考古 |
-| 工具 tab | — | 显式关闭；无 worker | 设置、快捷键、Fleet 总览 |
+| 会话 tab | — | 显式关闭；关闭 = 面板移除 → worker 优雅回收、监听器与 store 清理，会话文件保留 | 对话 |
+| 工具 tab | — | 单实例（`id=settings`，已开则聚焦）；无 worker | 设置 |
+| 预览 tab | `✦` | 面板 id `preview:<path>`：同一路径再次打开会关旧面板再开；不同路径可并存；**没有**"双击固定 / 编辑 / dirty"语义 | 文件预览 |
+| 改动 tab | `±` | 面板 id `diff:<tabId>:<toolCallId>`：同一调用聚焦并更新参数，不同调用/轮次可并存 | diff 预览 |
+| 特殊面板 | — | `welcome`（空布局）、`missing`（会话文件不存在）、`SessionOpening`（`pending` 乐观占位，不进布局持久化） | — |
 
-**徽标**：`●` 流式中（呼吸动画）；`未读` 后台 tab 收到 `agent_settled` 时标记；`⌁` worker 已回收（点按复活，02 §7.5）。
+**徽标**：`●` 流式中（`workerState === 'busy'`）；`•` 后台 tab 收到 `agent_settled` 且非活动时的未读（`data-busy` / `data-unread` 由 CSS 伪元素画出，标签复用 dockview 的 `DockviewDefaultTab`）。`PgTab` 订阅 `tabs[sessionName]`，改名时 `api.setTitle`；标签标题不写死在打开那一刻。
 
-**tab 操作**：右键菜单 = 重命名 / fork 此处 / clone / 在终端打开会话目录 / 休眠（丢 store 留游标，05 §4.3）/ 固定 / 关闭；溢出滚动 + `Cmd+1..9`。
+**tab 操作**：dockview 原生拖拽/分组；右键菜单 = 关闭 / 关闭其他 / 关闭右侧 / 关闭全部；标签栏右端在 >1 个标签时出现「关闭全部」按钮（3 秒内二次确认，关闭会停 worker）。标签不提供 fork / clone / 固定 / 手动休眠等其它操作。`Cmd+N` 新建会话、`Cmd+,` 打开设置。
 
 ### 1.4 上下文跟随规则（工作区的核心语义）
 
-1. **上下文跟随活动 tab**：右栏/底栏/状态栏展示的都是活动 tab 的项目与会话（文件树=活动 tab 的项目 cwd；统计=活动会话）；
-2. 会话 tab 被工具 tab/预览 tab 覆盖时：**保留上一个会话 tab 的只读上下文**（与 VS Code 编辑器失焦行为一致）；
-3. 后台 tab 的事件只进 store 与徽标，绝不触碰当前上下文的 UI（05 §3 前提）；
-4. 左侧栏的"会话视图"不随 tab 切换重置（它是导航面，不是上下文面）。
+1. **上下文跟随活动会话 tab**：右栏（文件树 root / 统计）、底栏、会话头部的终端按钮都按活动 tab 的 `cwd` / tabId 取数；
+2. 预览 / 改动 / 设置等非会话面板激活时**不切换活动会话**（`onDidActivePanelChange` 只认带 `tabId` 的会话面板），最后一个会话 tab 的只读上下文保留；
+3. 后台 tab 的事件只进 store、轨迹缓冲与徽标，绝不触碰当前上下文的 UI；
+4. 左侧栏的会话视图不随 tab 切换重置（它是导航面，不是上下文面）。
 
 ### 1.5 左侧栏视图
 
-| 视图 | 内容 | 阶段 |
-|---|---|---|
-| 会话（默认） | 多项目常驻分组（multi-root）；每组按最近活动排序；搜索（名称/路径）；组操作：新建会话（选模型/模板）、打开其他项目目录 | M1 |
-| Fleet | 宿主编排 runs 列表（06 A 层）+ 会话内子代理快捷入口（06 B 层） | M3 |
-| 搜索 | 跨会话内容搜索（M1：名称/拉取式；M2：本地索引） | M1/M2 |
-| 资源 | pi 包/skills/extensions/主题浏览器（读 `~/.pi/agent/` 清单） | M4 |
+左侧栏只有**会话视图**（`SessionsSidebar`），没有视图切换器；Fleet 视图在右栏（入口默认隐藏，§1.6），资源浏览器与跨会话内容搜索不在当前实现中。
 
-**已删除项目的会话汇总成一个收起的组**（2026-09-28 真机回归）。起因是"读会话根"改成
-两种布局都认之后（03 §2.8）：自定义 `sessionDir` 下 pi 会把每次 `pi -p` 的会话**平铺**
-写进同一个目录，其中大量是它自己在 `/private/tmp/...`、`/var/folders/...` 里跑出来的，
-于是侧栏一次多出 76 个"每个只挂 1 个会话"的分组；它们比真项目**新**，纯按时间排序就把
-`/Users/wxk`、`1m-go-websockets` 挤到第 16、27 位 —— 用户看到的就是"原来的会话没有了，
-多了一堆新的会话"。
-
-规则（`buildSidebar`，纯函数可测）：
-
-- 分组里**只要还有**会话的目录存在，就仍按普通项目排（按最新会话降序）；
-- 所有会话的目录都不存在的分组 → 合并成一个「已删除的项目目录」汇总组，
-  **沉到最后、默认收起**，组头显示条数，展开后才列出来；
-- **不过滤**：这些会话文件都还在（pi 的 `--resume` 也能看到它们），过滤掉等于替用户删；
-- 汇总组里**不提供「新建会话」**（cwd 已不存在，`tab_create` 必然返回 `SESSION_CWD_MISSING`），
-  展开时给一句"目录已不存在，打开可能失败"。
-
-判据直接用后端已有的 `SessionMeta.cwd_missing`（逐会话），前端不额外查文件系统。
-
-展开后提供**「全部移到回收站（N 个）」**（用户要求）：走的是和单条删除**完全同一条**
-`session_delete` → 系统回收站的路，不是一个"直接 `rm`"的快捷方式——那样就绕过了回收站，
-用户后悔时找不回来。逐条发、逐条从 store 移除，中途失败也保住已删部分的状态，
-最后把成功/失败条数一起报出来（不吞错）。
+- **品牌行**：logo、`Piggy`、版本号按钮（打开「关于 Piggy 与许可」§2.5）、主题切换、收起侧栏。
+- **新会话**：侧栏按钮打开新建对话框（路径输入框、系统目录选择、最近工作区）；`Cmd+N`/命令面板直接按默认 cwd 建会话，不弹窗（`lib/appCommands.ts::newSessionTab`）。
+- **搜索**：按会话标题或 `session_id` 过滤（`Cmd+Shift+F` 聚焦）。
+- **工作区分组**：按会话文件的 `cwd` 分组（multi-root）；组内会话与组之间都按**创建时间**降序（最后活动时间放 tooltip）；每组默认显示前 3 条 +「展开其余 N 个会话」，组头有「在该目录新建会话」。
+- **已删除的项目目录**：组内全部会话的 `cwd_missing` 为真时，合并成一个「已删除的项目目录」汇总组，沉到最后、**默认收起**、组头显示条数；展开后提示"目录已不存在，打开可能失败"，**不提供新建会话**。判据直接用后端 `SessionMeta.cwd_missing`，前端不额外查文件系统。**不过滤**——会话文件都还在，pi 的 `--resume` 仍能看到。
+- **批量清理**：汇总组提供「全部移到回收站（N 个）」，与单条删除走**同一条** `session_delete` → 系统回收站的路（不是 `rm` 快捷方式）；逐条发送、逐条从 store 移除，中途失败保住已删部分，最后一起报告成功/失败条数。
+- **单条操作**：打开、生成标题、看看会拿什么去生成、重命名、导出 HTML、删除（`session_delete`）；右键菜单是完整入口（§2.4）。
+- **行内信息**：相对创建时间（`title` 里给创建/最后活动的完整时间）；已打开但非当前会话的行前加 `•`；`cwd_missing` 的行带 `⚠`；标题过长由 `title` 属性给全文。
 
 ### 1.6 右侧栏视图（辅助）
 
+右栏有四个视图；`文件`为默认：
+
 | 视图 | 内容 | 备注 |
 |---|---|---|
-| 文件 | 活动 tab 项目的**只读**目录树（懒加载展开）+ 文件类型图标（Seti 子集，10 §4）；点击开预览 tab；`fs_list_dir` 的 root 由 Rust 按 `tabId` 取，前端不再传路径。快捷编辑已于 2026-10-28 删除（09 M4） | 预览默认限工作区；工作区外文件需原生确认（03 §2） |
-| 变更 | 活动会话的 `edit`/`write` 工具调用聚合为会话级 changeset：文件分组 + diff 列表 + 复制 patch；点击开 diff 预览 tab（Monaco DiffEditor，10 §2.1） | 数据源=转录流内已有 diff，零额外进程 |
-| 子代理 | 06 §5 统一 Fleet 视图（B 层快照 + A 层 lane 摘要）。⚠️ **2026-09-24 起入口按钮隐藏**（用户："Fleet 功能暂时也隐藏掉按钮"）：视图与 `fleet:*` 通道都在，`RightBar.tsx` 的 `SHOW_FLEET_ENTRY = false` 控制露不露；门禁第 4 段改从事件总线（`rightbar-view`）进入 | M3 |
-| ~~会话树~~ | **2026-09-24 移除**（用户："会话树这个功能好像没什么用"）：只读树 + 没有就地切分支的 RPC 入口，留着只是噪音。`get_tree` 通道仍在（Rust 侧 `sessions/tree.rs` 不动） | 原 §4.5 的分支树移入 |
-| 统计 | `get_session_stats`：tokens/cost 图表、上下水位条、压缩历史 | |
-| 通知 | 扩展 `notify` 的历史（新的在前；级别色条 info/warning/error/success；来源 tab + 时间）。**打开视图即全部已读**，不在每条通知里再点一次；未读数只体现在图标轨的圆点上 | 数据源 `extension_ui_request{method:notify}`；不再弹右下角 toast（02 §8） |
-| Widgets | extension `setWidget` 面板（02 §8；aboveEditor/belowEditor 语义降级为 Composer 上/下常驻插槽） | |
+| 文件 | 活动 tab 项目的**只读**目录树（懒加载展开）+ Seti 文件类型图标（10 §4）；点击开预览 tab；`fs_list_dir` 每次带 `{tabId, path}`，root 由 Rust 按 `tabId` 的 cwd 得出并限制 `path` 在其子树内 | 预览默认限工作区，工作区外需原生确认（03 §2.18）；当前没有快捷编辑 |
+| 统计 | `pi_get_session_stats`：总/输入/输出/cacheRead tokens、缓存命中、成本、上下文占用与用量条、消息/工具调用计数；`refresh-stats` 事件触发刷新 | 默认视图是文件，统计是次级入口（避免与 Composer dock 的状态行重复展示） |
+| 通知 | 扩展 `notify` 的历史：新的在前，级别色条（info/warning/error/success）、来源 tab + 时间；同 id 去重，最多 100 条 | 打开视图即全部已读；未读数只体现在图标轨圆点；不弹右下角 toast（02 §8） |
+| 子代理（Fleet） | 06 §5：A 层宿主编排 runs（模板/任务启动、中止、lane 状态与结果预览、steer、提升为标签页）+ B 层活动会话的子代理 lane（刷新走 `/piggy:status`，缺 pi-subagents 时显式降级） | 入口按钮当前隐藏（`RightBar.tsx` 的 `SHOW_FLEET_ENTRY = false`）；视图与 `fleet:*` 通道仍在，可由 `rightbar-view` 事件打开；无可见按钮 |
 
-**可折叠（2026-10-14）**：三条入口写的是同一个状态（`stores/ui.ts` 的 `rightpanelOpen`）——
-图标轨顶上那颗开关、`Cmd+\`（命令 `rightpanel.toggle`，docs/07 §2.1）、命令面板；
-几何由 `AppFrame` 那个 `collapsible` Panel 执行（`collapsedSize` / `collapsedThreshold` = `RIGHT_RAIL_W`），
-`RightBar` 只按同一个状态决定**画不画内容**（折叠时卸载，不是 CSS 藏起来）。
-反方向（拖 sash）由 Panel 的 `onResize` 回写状态，否则按钮会说反话。
-**视图状态（文件/统计/通知/Fleet）仍在组件里**，不进 store：折叠卸载的只是内容那一层，
-面板与组件没有被重建，所以折来折去不会把当前视图弄丢（`src/test/right-rail.test.tsx` 钉着这条）。
+**变更不是右栏视图**：会话级 changeset 由转录回合尾的 `ChangedFiles` 卡片和差异标签承载（§2.1.3）。**Widgets 也不是右栏视图**：`SessionWorkspace` 内预留了扩展 Widgets 槽位（`uiStore.widgets[tabId]`，二级页签与转录之间）；当前 `setWidget` 请求尚未接入前端分发（`handleFireAndForget` 只处理 `notify` 与 `set_editor_text`），槽位为空时不渲染。
 
-### 1.7 底部面板（终端 / bash，2026-10-17 落地）
+**折叠机制**：图标轨顶上那颗开关、`Cmd+\`（命令 `rightpanel.toggle`，07 §2.1）、命令面板写同一个状态；几何由 `AppFrame` 的 `collapsible` Panel 执行；`RightBar` 只按 `open` 决定画不画内容（折叠时卸载，不是 CSS 隐藏）。**视图状态（文件/统计/通知/Fleet）在 `RightBar` 组件内**，不进 store：折叠只卸载内容层、组件本身不重建，所以折来折去不会丢当前视图（由 `src/test/right-rail.test.tsx` 钉住；`ui:startup` 右栏折叠段量折叠宽 === `.pg-rightrail` 宽）。
 
-两个 pane 共用一条标题条（`BottomPanel`），开合与当前 pane 都在 `stores/ui.ts`：
+### 1.7 底部面板（终端 / bash）
+
+两个 pane 共用一条标题条（`BottomPanel`），开合与当前 pane 都在 `stores/ui.ts`；**两个 pane 都保持挂载**（非活动的那个 `hidden`），切 pane 不卸载，终端进程与现场不丢。
 
 | pane | 谁在执行 | 起始目录 | 组件 |
 |---|---|---|---|
 | **终端**（默认） | **你自己**敲命令，真 shell（`pty.rs` + xterm.js） | **当前会话的工作目录** | `TerminalPane` |
 | **bash** | 交给 pi 的 `bash` 工具跑（输出随下一条消息注入上下文，02 §3.3） | pi 侧的会话 cwd | `BashPanel` |
 
-五条口径（都是这次踩实的）：
+口径：
 
-1. **快捷键 `Ctrl+``**（VS Code 同键，`panel.terminal`）：已开在终端上 = 收起；已开在 bash 上 = 切回终端。
-   `⌘J`（`bash.toggle`）留在 bash pane 上。另有一颗**图标按钮**在会话头部（`.`pg-icon-btn`，`data-open-terminal`）——
-   放在那儿是因为终端的 cwd 就是**这个会话的**工作目录（标题栏是窗口级的，语义对不上）。
-2. **起始目录 = 当前会话 cwd**：`pty_open { cwd }` 从 `useTabs.tabs[tabId].cwd` 来，Rust 侧只在
-   "cwd 拿不到 / 不是目录"时才退主目录。早先这一行写死主目录（当时只服务 OAuth 登录），
-   于是"打开终端永远在 `~`"——用户 2026-10-17 明确要求跳当前工作目录。
-3. **生命周期**：面板打开 → 起 PTY + 挂 xterm；**关面板 = 结束这个终端**（卸载即 `pty_close`）。
-   这是有意的：重新打开时按当前 cwd 起一个新的，否则"换了项目点终端还停在旧目录"更让人困惑。
-   切 pane（终端 ↔ bash）**不卸载**组件，所以现场与运行的进程都还在；右下角「重启」按当前 cwd 重开。
-   **shell 自己退出（`exit` / Ctrl-D，退出码 0）也是同一条**：收掉 PTY 并关闭面板，不再显示
-   「终端进程已退出 + 重启」的墓碑（2026-10-22 用户要求；再要终端就重新 `Ctrl+``）。
-4. **输入归属**：面板打开时焦点给终端；`Ctrl+`` 在终端里也生效（`xterm` 的 textarea 只 preventDefault、
-   不 stopPropagation，全局 keymap 用的是带修饰键白名单，见 `keymap.ts`）。
-5. **跟随底部由 xterm 自己负责**：视口在底部时它自动跟随输出。**不要**在外面再写
-   `scrollToBottom` 逻辑（2026-10-22 实测多余）。当时"输出一长就得手滚一点 + 两条滚动条"
-   的真正原因是 `.pg-terminal-host` 带了 padding，而 FitAddon 只减 xterm 元素自己的 padding、
-   不减父元素（host）的 padding —— 于是多算一行，xterm 底部溢出，外层多一条滚动条。
-   修法是把内边距挪到 `.pg-terminal`（见 `styles.css`）。
-
-- **输出**：通道级日志（`pi:frame`/`pi:commit` 采样）、`app:stats` 资源仪表（05 §6.1）；扩展 `notify` 历史在右栏「通知」视图，不在这里（02 §8）。
+1. **快捷键**：`Ctrl+\``（`panel.terminal`）已开在终端上 = 收起；已开在 bash 上 = 切回终端；`Cmd+J`（`bash.toggle`）开/bash pane 或收起。会话头部另有终端图标按钮（`data-open-terminal`）——终端 cwd 属于**这个会话**，标题栏是窗口级语义，放在头部才对应。焦点在终端里时 `Ctrl+\`` 仍生效（xterm 的 textarea 只 `preventDefault`、不 `stopPropagation`，全局 keymap 用修饰键白名单）。
+2. **起始目录 = 当前会话 cwd**：`pty_open { cwd }` 取 `tabs[tabId].cwd`；Rust 只在 cwd 拿不到/不是目录时退主目录。cwd 只在终端创建那一刻读一次，切换会话标签不会搬走已打开的终端。
+3. **生命周期**：面板打开 → 起 PTY + 挂 xterm；**关面板 = 结束这个终端**（卸载即 `pty_close`），重新打开按当前 cwd 新起一个。shell 自己 `exit` / Ctrl-D 同样收掉 PTY 并关闭面板，不留「已退出 + 重启」墓碑。右下角「重启」按当前 cwd 重开。打开面板时焦点给终端。
+4. **跟随底部**由 xterm 自己负责（视口在底部自动跟随）；**不要**在外面再写 `scrollToBottom`。内边距必须放在 `.pg-terminal` 而不是宿主 `.pg-terminal-host`，否则 FitAddon 多算一行导致底部溢出、多一条滚动条。xterm 与 CSS 通过动态 `import()` 按需加载（首次打开终端才加载），配色在挂载与主题变化时从 `--pg-*` 计算值读取（xterm theme 读不到 CSS 变量），字体用 `--pg-mono`。
+5. **bash pane**：输入命令 → `pi_bash`；`bash_execution_update` 逐段追加输出；显示 `[exit N]`、截断提示与 interrupt/clear 按钮；输出由 pi 注入下一轮上下文。
+6. **没有「输出」pane**：通道级日志/事件采样不在底部面板；扩展 `notify` 历史在右栏通知视图（§1.6）。
 
 ### 1.8 布局引擎与持久化
 
-- 分工：外框（左右栏/底面板的框线伸缩）= `react-resizable-panels`（轻量）；编辑区（tab 组/split/拖拽）= **dockview，M1 即引入**（10 §决策表）；业务组件只面向 **LayoutManager 抽象**（viewType 注册制），换引擎不动业务；
-- 持久化：每个项目（workspace）记忆两侧栏开合/尺寸/活动视图、面板高度、tab 顺序与固定态（写入 `config/app.rs`，项目路径哈希作键）；⚠️ **还没做**：目前左栏 `sidebarOpen`、右栏 `rightpanelOpen` 都只是本次运行的状态（重启回默认展开），**故意不给右栏单独开一个 localStorage 后门** —— 这块要落地就左右一起（见 §1.2 那一行）；
-- 专注模式：`Cmd+K Z`（chord）隐藏两侧+面板；再次执行或 `Esc` 退出；
-- 弹性下限：**未实现**。docs/12 §1.5 定了 `SIDEBAR_AUTO_COLLAPSE = 1024`（视口 < 1024px 自动折叠）与"主工作区永不低于 560px"，Piggy 目前是纯百分比（侧栏 13–38% / 主区 ≥40% / 右栏 13–34%），窄窗口下侧栏被压到 13%（620px 窗口 = 122px）也不会自动折叠。要接的话现在**安全**了（折叠后有图标轨可点回来，见 §1.2），但仍是有意为之的产品决策；另注意 `SIDEBAR_MIN/MAX/DEFAULT = 264/420/280`（px）也还没接。
+- **引擎分工**：外框（左右栏/底面板）用 `react-resizable-panels`；编辑区用 **dockview**（tab 组、split、拖拽、面板生命周期、持久化 JSON）；没有另一层自研 LayoutManager 抽象，业务组件直接由 `EditorArea` 的 panel 组件注册表挂载（`session` / `settings` / `preview` / `diff` / `welcome` / `missing`）。
+- **持久化**：`layout_save` / `layout_load` 把 dockview 布局写进 `~/.piggy/layout.json`（全局一份，800ms 防抖；`stripPendingPanels` 剔掉乐观占位面板）。恢复时按面板 `params` 重建 worker、把旧面板 id 对应的 `params.tabId` 映射成新 `tabId`；会话文件缺失/空白会话标成 `missing` 预览。`shouldApplyLayout` 保证布局只套到本轮开始时捕获的 dockview 实例；`shouldCloseTabOnPanelRemoved` 保证套布局引起的移除不当作"用户关标签"（`lib/layoutLifecycle.ts`，`layout-restore.test.ts` / `layout-lifecycle.test.ts`）。
+- **不持久化**：左栏 `sidebarOpen`、右栏 `rightpanelOpen`、底部 `panelOpen` / 当前 pane、右栏当前视图、右栏宽度；重启回默认（左/右展开、面板收起、视图=文件）。主题单独存 `localStorage('pg.theme')`；应用设置存 `~/.piggy/config.json`（`PerfConfig`，03 §2.10）。
+- **窄窗口**：纯百分比约束（左 20% / 13–38%，主区 ≥40%，右 18% / 13–34%，底 35% / 12–75%）；没有 `SIDEBAR_AUTO_COLLAPSE` / `SIDEBAR_MIN|MAX|DEFAULT`，也不自动折叠窄窗口；没有专注（zen）模式。折叠态的 `SidebarRail` 56px 与展开态 `RIGHT_RAIL_W = 40` 必须分别与 CSS 的 `.pg-rail-left` / `.pg-rightrail` 同值（`ui:startup` 量真实几何）。
+- **接入约束**：`DockviewReact` 必须显式传 `theme`；`react-resizable-panels` 的 `defaultSize` 必须带单位；`collapsible` Panel 的折叠宽与右轨宽同值（改一处必须改另一处）。
 
 ### 1.9 多项目（multi-root）语义
 
-- 单窗口多项目：左侧栏"会话视图"的项目分组即工作区根集合；每个 tab 绑定唯一项目（pi worker 的 cwd，01 §2.2）；
-- 新建会话必须先有项目上下文（从分组内 + 或"打开项目"选择目录）；
-- 项目移除只移出侧栏，不删任何会话文件（会话文件仍由 pi 目录规则管理，02 §6.1）。
+- 单窗口多项目：左侧栏的分组就是"工作区根集合"，由会话文件的 `cwd` 归并得出；每个 tab 绑定一个项目 cwd（pi worker 的 cwd，01 §2.2）。
+- 新建会话的目录入口：分组内「+」或顶部「新会话」对话框选目录（留空 = 用户主目录）；`Cmd+N`/命令面板按默认 cwd 直接建会话。
+- 没有独立的"项目登记/移除"操作：删除会话只把文件移到回收站，不动目录；目录消失的会话在侧栏归入「已删除的项目目录」（§1.5）。
 
-### 1.10 轨迹视图（Trajectory，M1 v1 / M2 时间线）
+### 1.10 轨迹视图（Trajectory）
 
-参考 DSH 轨迹页（docs/11，dsh_3.png）：对话之外提供"全过程回放"视角。Piggy 的数据源天然齐全——`get_entries`（append-only 树，含工具调用/压缩/label）+ 实时事件流，无需 pi 侧任何改动。
+会话 tab 内二级页签 `对话 | 轨迹`（`SessionWorkspace` 的局部状态）。轨迹数据 = `pi_get_entries` 快照（首次打开轨迹页时读取）+ 实时 `pi:commit` 追加（后台 tab 同样写入 `stores/trajectory.ts`）；无需 pi 侧改动。
 
-- **入口**：主工作区会话 tab 内二级页签 `对话 | 轨迹`（同 DSH；与右栏"会话树"互补：树看分支结构，轨迹看时间顺序）；后台 tab 的事件同时写入轨迹缓冲；
-- **事件流列表（M1）**：按轮次分组的全事件行——角色芯片（系统/用户/上下文/助手/工具/压缩/label）、工具行 `toolName args → result`（单行截断 + 点击展开全文）、每行可折叠；过滤：时长/轮次/调用类型；搜索框（前端过滤 M1，本地索引 M2）；
-- **压缩行必须可展开**（2026-09-23 用户："上下文压缩的轨迹是无法看到细节的？"）：DSH 的轨迹在选中
-  `compacted` 记录时给「概述 / 原始输出」两页，概述里有状态、时长与**摘要全文**
-  （`TrajectoryTable.tsx:3255-3296`；cell 形状见 `ui-trajectory/src/client/layout.ts:333-362`）。
-  Piggy 没有详情面板，就把同样的东西放在**行内展开**里（`row.detail` + `expandable`）：
-  触发原因 / 压缩前后 token / 保留边界 / 涉及文件 / 摘要调用用量 / 摘要全文（03 §3.0f）。
-  这一行的折叠分支过去永远不成立（`detail`/`expandable` 都没设），于是"点不开＝看不到细节"；
-- **三轨时间线（✅ 已落地 M1）**：输入/模型/工具三条水平泳道的甘特式全景（会话起点→末尾）。
-  > **2026-09-23 更正**：此处原写"需要 Rust 侧为事件信封补充单调时间戳（`pi:frame`/`pi:commit` 加 `t` 字段）"，
-  > 该前提**只对实时帧通道成立**。时间线的主数据源是 `get_entries`（append-only 账本），
-  > 每条记录本来就带 `timestamp`，`stores/trajectory.ts` 早已解析为 `ts`——
-  > 因此账本时间线**无需任何 Rust 改动**即可落地，已按 docs/12 §4.7 的几何实现
-  > （`TrajectoryTimeline.tsx`，44px 标签栏 + 三轨 7/21/35px + span 8px 高）。
-  > 纯函数 `laneFor` / `buildSpans` 有单测（`src/test/timeline.test.ts`）。
-  > 缺时间戳时自动退化为等宽 sequence 模式。实时帧补 `t` 字段仍是 M2 的独立事项（用于边收边画）；
-- **渲染纪律**：轨迹列表同样虚拟化 + 纯文本渲染（复用 §5.1 转正阶段管线），事件行组件 antd-free。
+- **全事件流**：按轮次分组（每个 user 行开启一轮），角色芯片 7 种 DSH 账本类型（系统 / 用户 / 上下文 / 助手 / 工具 / 子工具 / 已压缩）+ Piggy 扩展「标记」；芯片几何 19px 高 / padding 0 5px / r4 / 10px 字号 / 650 字重。工具行是单行等宽摘要（`toolName` + 结果前 200 字，运行中带 `…`），可展开到等宽 `<pre>` 详情；助手长回复、system `sections`、压缩条目同样行内展开。只有文本搜索（空白切词 AND、大小写不敏感），**没有角色过滤器**；工具栏 32px，含「轮次」「调用」批量折叠开关与搜索框。
+- **可展开内容**：长助手回复（超过约 160 字符给 `detail`）、system 消息的 `sections` 全文、压缩条目详情；失败/中止回合标红并给原因。压缩行必须带全细节：触发原因（manual / threshold / overflow）、压缩前 token、保留边界 `firstKeptEntryId`、涉及文件、摘要调用用量、摘要全文；一次压缩的 `compaction_start` → `entry_appended` → `compaction_end` 合到同一行，失败/中断如实显示，不写成"完成"。
+- **三轨时间线**（`TrajectoryTimeline.tsx`，有可见行时渲染在表格上方）：输入 / 模型 / 工具三条泳道，44px 标签栏 + 整块 50px，轨道落在 7/21/35px，span 高 8px、最小宽 2px；`laneFor` / `buildSpans` 是纯函数（`timeline.test.ts`）；有 `timestamp` 时按时间差布宽，缺时间戳退化等宽 sequence 模式；点击/悬停高亮定位。
+- **渲染纪律**：列表不做虚拟化，行用 `content-visibility: auto` 控制离屏绘制；详情用纯文本 `<pre>`（不走 Markdown 渲染器）；事件行组件 antd-free（`features/chat/**` 整体禁 antd）。
+- 数据量增长与轮次、时间线口径由 `trajectory.test.ts` / `timeline.test.ts` / `ui:startup` 的轨迹段覆盖。
 
 ## 2. 组件树与渲染责任
 
+全局错误边界与三类事件（运行时异常 / 资源加载失败 / 合成事件）的日志分流见 03 §2.18b；错误上报在应用模块求值前安装。
+
 ```
-<App>
- ├─ <AppFrame/>                      布局骨架（LayoutManager，§1.8）
- │   ├─ <TitleBar/>                  （antd-free，含窗口控制）
- │   ├─ <SideBarHost/>               左侧栏视图宿主：会话/Fleet/搜索/资源（§1.5）
- │   ├─ <EditorArea>                 dockview：tab 组/split/拖拽（10 §）
- │   │   ├─ <TabStrip/>              自研：预览语义/徽标/溢出（§1.3）
- │   │   ├─ <EmptyEditor/>           **一个面板都没有时**盖在编辑区上的占位：
- │   │   │                           水印 🐷 + 基础快捷键表 + 中央入口（点一下就执行）
- │   │   └─ tab 内容路由（viewType → 组件）：
- │   │       ├─ <SessionWorkspace/>  会话 tab：SessionHead + Transcript + Composer（§2.1）
- │   │       ├─ <FilePreview/>       预览 tab（MonacoHost · Monaco 只读，10 §2）
- │   │       │   └─ <OpenPathAction/>  头部最后一格：「用外部应用打开**这个文件**」
- │   │       │                        （系统文件关联；与目录那档共用 <OpenTargetButton>）
- │   │       ├─ <DiffPreview/>       预览 tab（Monaco DiffEditor）
- │   │       ├─ <SettingsTab/>       设置工具 tab：**左侧竖排导航 + 右侧内容**（DSH 设置弹窗
- │   │       │                       的版式），三节：模型 / 通用设置 / 高级（§2.2）
- │   │       ├─ <KeymapTab/> <FleetTab/> <LoginTerminalTab/>（M4）
- │   ├─ <ViewRail side="right"/> + <RightBarHost/>   右侧栏视图宿主（§1.6）
- │   ├─ <PanelHost/>                 底部面板：终端（xterm）/输出（§1.7）
- │   └─ <StatusBar/>                 状态栏（antd-free）
- ├─ <DialogRouter/>                  Extension UI 弹窗（antd，02 §8）
- └─ <CommandPalette/>                自研
+<ErrorBoundary>                          main.tsx 包裹 App；全局错误上报在模块加载前安装
+ └─ <App>                                ConfigProvider + antdApp + FeedbackBridge（§6）
+     ├─ <AppFrame>                        §1：布局骨架、启动 boot、命令注册、自动标题订阅
+     │   ├─ 应用级 banner                 启动失败 / worker 反复崩溃
+     │   ├─ <SidebarRail/>                仅左侧栏折叠时（56px）
+     │   └─ react-resizable-panels Group
+     │       ├─ <SessionsSidebar/>        左侧栏（§1.5）
+     │       ├─ 主区 vertical Group
+     │       │   ├─ <EditorArea/>         dockview；§1.3 的 tab 类型都在这里
+     │       │   │   ├─ <PgTab/>          DockviewDefaultTab + ●/• 徽标
+     │       │   │   ├─ <TabActions/>     关闭全部（二次确认）
+     │       │   │   ├─ <EmptyEditor/>    0 面板时覆盖
+     │       │   │   └─ 面板组件：<SessionWorkspace/> / <SettingsTab/> /
+     │       │   │        <FilePreview/>（MonacoHost） / <DiffView/>（FileDiff） / welcome / missing
+     │       │   └─ <BottomPanel/>        终端 TerminalPane / bash BashPanel（§1.7）
+     │       └─ <RightBar/>               内容（open 时）+ 40px 图标轨（§1.6）
+     ├─ <DialogRouter/>                   Extension UI 弹窗串行队列（antd，02 §8）；notify 转通知中心
+     ├─ <CommandPalette/>                 Cmd+K，自研；命令 + 会话
+     ├─ <HelpOverlay/>                    快捷键速查与改绑（antd Modal）
+     ├─ <AboutDialog/>                    「关于 Piggy 与许可」（antd Modal，§2.5）
+     └─ 会话 tab 内：<SessionWorkspace/>  §2.1（SessionHead / 对话|轨迹 / Transcript / Composer）
 ```
+
+**antd 边界（01 §3.4、04 §2 铁律）**：`features/chat/**` **整个目录**禁止导入 `antd` / `@ant-design/*`（eslint `no-restricted-imports` 按目录规则）；`Transcript` 及所有转录行组件因而保持 antd-free。允许 antd 的区域：设置页、Extension UI 弹窗、`SessionsSidebar` 的弹窗、`BashPanel`、`HelpOverlay`、`AboutDialog`；`CommandPalette`、`SidebarRail`、`RightBar`、`EmptyEditor`、`SessionStatusLine` 按自研/无 antd 实现。
+
+**全局键位与命令入口**：动作 id 的唯一来源是命令注册表（`lib/commands.ts` + `lib/appCommands.ts`）；`lib/keymap.ts` 用 `DEFAULT_KEYS` + `localStorage('pg.keymap')` 覆盖实现 chord 匹配与冲突检测，非 mac 平台把 Ctrl 归一到 `cmd` 主键，`useKeymap` 在 window 上分发（输入框内无修饰键组合不触发，带 Cmd/Ctrl 的仍生效）。`Cmd+K` 打开 `CommandPalette`（命令 + 前 20 条会话，前 12 条匹配，`↑↓/Enter/Esc`），`Cmd+/` 打开 `HelpOverlay`（列全部命令、改绑、冲突拒绝）。键位与面板细节以 [07-keybindings-and-commands.md](07-keybindings-and-commands.md) 为准。
 
 ### 2.2 设置页（SettingsTab）
 
-版式抄 DSH 的设置弹窗：**左侧竖排导航 + 右侧内容列**（DSH `ui-settings` 的 shell）。
-横向胶囊在条目变多以后会挤成一团，而这一页的条目只会继续长（插件、Agent 预设…）。
-
-四节，对应"配置 pi 的几层需要"：
+版式对齐 DSH 设置弹窗：**左侧竖排导航 + 右侧内容列**；四节：
 
 | 节 | 内容 | 组件 |
 |---|---|---|
-| **模型**（默认） | 提供商列表（名字 + 状态点 + 编辑/删除）→ 一比一对应的编辑卡片 → 添加流程。卡片内：API 密钥（主字段）+「检测」+ 折叠的「自定义设置」（API 地址 / API 协议 / 模型目录 / 获取可用模型） | `ProvidersSection` + `ProviderEditor` + `ModelRows` + `FetchModelsDialog` |
-| **插件** | pi 的扩展：按加载优先级分组列出四个来源 + pi 内置，逐行启停/升级/删除，安装对话框与任务输出 | `PluginsSection` + `InstallPluginDialog` |
-| **通用设置** | 会话目录、pi 可执行文件、新会话默认权限、并发上限、子代理委派、标题生成（字数/取材/模型/自动生成开关） | `GeneralSection` |
-| **高级** | `models.json` / `settings.json` 的原始 JSON 编辑器（表单覆盖不到的字段的逃生口） | `AdvancedSection` |
+| **模型**（默认） | 提供商列表（名字 + 状态点 + 编辑/删除）→ 一比一对应的编辑卡片 → 添加流程（第三方目录 / 自定义模型 API）；卡片内：API 密钥（主字段）+「检测」+ 折叠的「自定义设置」（API 地址 / API 协议 / 模型目录 / 获取可用模型） | `ProvidersSection` + `ProviderEditor` + `ModelRows` + `FetchModelsDialog` |
+| **插件** | pi 的扩展：按作用域分组列出四种来源 + pi 内置，逐行启停/升级/删除，安装对话框与任务输出 | `PluginsSection` + `InstallPluginDialog` |
+| **通用设置** | 基础会话目录（显示当前生效目录与来源：默认 / settings / `PI_CODING_AGENT_SESSION_DIR`）；会话标题（字数上限默认 25、硬上限 205；取材「第一条 + 最近几条」/「只看第一条」/「只看最近几条」；标题模型 override；思考强度；自动生成标题开关）；pi 可执行文件（系统 / 捆绑 / 自定义 + 当前生效路径与来源、`PI_BIN` 覆盖警告）；新会话默认权限；并发会话上限 + 空闲回收；会话预览滚动条（关闭 / 左侧 / 右侧）；工作步骤展示四档；随包内置插件开关；子代理委派 | `GeneralSection` + `BundledPluginsRow` |
+| **高级** | `models.json` / `settings.json` 的原始 JSON 编辑器（MonacoHost，保存前 `JSON.parse`）；`models.json` 的内联密钥显示为 `__PIGGY_REDACTED__`，保存时原样还原；**不显示 auth.json 明文**，密钥在「模型」页改 | `AdvancedSection` |
 
-「模型」一节对齐 DSH `ui-settings-models`（`ModelsSection` / `ProviderEditor` / `ModelListEditor`），
-并针对 pi 的实际情况做了三处**有意的差异**：
+「模型」一节对齐 DSH `ui-settings-models`，并有三处有意的差异：
 
-1. **密钥来源写在脸上**。pi 的密钥有三级来源且只有一级生效
-   （`provider-composer.ts:347-375`：auth.json 凭据 > models.json 的 `apiKey` > 环境变量）。
-   本机真实形态就同时存在（cc-switch 那类工具把密钥写进 models.json，auth.json 是空的），
-   所以列表行与编辑卡片都显示"当前生效的密钥来自：X"，且当两处都有时给出黄色警告 +
-   一键"从 models.json 删掉它"。只写"已配置"= 用户改了没生效也查不出来。
-2. **状态点只有两种**（有密钥 / 没密钥），与 DSH 的 credential dot 同义；DSH 的"首跑姿态"
-   （一个提供商都没配时把添加卡直接展开）照搬。
-3. **检测/获取可用模型优先读 pi 的本地模型目录**（`models-store.json`，`pi update` 维护），
-   目录里没有才真发一次 HTTP。这与 DSH `discovery.ts` 的规则一致（"目录里有的就不上网问"），
-   但数据源搬到了 pi 的缓存上。结果里带 `source`/`url`，界面写清楚"这条是目录里的还是问出来的"。
+1. **密钥来源写在脸上**。pi 的密钥按 auth.json 凭据 > models.json 的 `apiKey` > 环境变量的优先级生效；列表行与编辑卡片都显示"当前生效的密钥来自：X"，两处都有时给出警告 + 一键"从 models.json 删掉它"。密钥存储位置（pi 凭据库 / models.json 明文）是用户可见的选择。
+2. **状态点只有两种**（有密钥 / 没密钥）；一个提供商都没有时添加卡直接展开（首跑姿态）。
+3. **检测 / 获取可用模型优先读 pi 的本地模型目录**（`models-store.json`），目录里没有才真发 HTTP；结果带 `source`/`url`，界面写明"来自目录"还是"问出来的"。
 
-数据只有一个来源：`provider_overview`（03 §2.12）。任何写操作之后**重新拉取**，
-前端不做本地合并——否则界面显示的和 pi 真正读到的会分叉。
+数据只有一份：`provider_overview`；任何写操作之后**重新拉取**，前端不做本地合并。校验：提供商 ID 不允许空白与 `/`、不能重复；API 地址必须以 `http(s)://` 开头；保存前先落配置、最后写密钥。相关测试：`providers-section.test.tsx`、`providers-ipc.test.ts`、`providers-mock-shape.test.ts`；`ui:startup` 的模型/配置/高级段。
+
+生效时机：设置写的是 pi 的配置文件（原子写 + `.bak`）；已运行的 worker 持有旧配置，**新建 / 重启的会话**才生效——pi 可执行文件与默认权限两处明示这一点。自动标题、预览滚动条、工作步骤展示由前端 store 即时订阅，改动立即作用到当前界面；`sessionDir` 改动走原生确认（03 §2.10）。
+
+写路径：`provider_save` 只动界面拥有的字段（name/baseUrl/api/apiKey/models），未知字段原样保留；模型行按 id 字段级合并；删除提供商同时移除 models.json 配置与凭据（模型目录缓存保留）；改 `baseUrl` 且该提供商已有密钥时由 Rust 弹原生确认（03 §2.12）。
+
+子代理委派开关（`subagent_delegation`）开启后：新会话的系统提示词追加委派策略，并自动激活 `subagent` 工具；子代理**继承当前权限档位**（限制档下拿不到 shell，工具白名单与父会话一致，子会话加载同一份守卫；06 §6）。
 
 ### 2.1.4 任务清单（TodoRow / TodoPanel）
 
-todo 是**插件提供**的能力（docs/03 §2.20）：没探测到已启用的插件时，这一节的两个组件
-都返回 `null`，界面与从前一模一样。用户的要求就是这条分界线。
+todo 是**插件提供**的能力（03 §2.20）：没有探测到已启用的 todo 插件时，两个组件都不出现，`todo_write` 退回通用工具行——界面与没有该功能时一致。
 
-#### 转录里的清单行（`TodoRow`，DSH `ui-tool/.../todo-row.tsx`）
+#### 转录里的清单行（`TodoRow`）
 
 ```text
 ▸ 更新任务清单 · 1/3 已完成 · 跑回归测试          +1   新增 1 · 更新 2 · 移除 1
   展开 ↓ 与上次清单相比 · 1 项未变化
          ✓ 写迁移脚本            已完成
          ◐ 跑回归测试            进行中
-         ◐ 补一条端到端验证      进行中
          ・更新文档（删除线）    已移除
 ```
 
-* 行的几何与工具窄行**同一套**（`DisclosureRow`：24px / 16px 前导框 / 13px 标题），
-  因为它本质上就是一行工具调用（docs/12 §3.3）；
-* 摘要两半**故意分开**：`n/m 已完成 · <第一件进行中的事>` 会被省略号截断，
-  而"还有几条在跑"（`+N`）与差异摘要放在**不可省略**的一侧（DSH 的 `summarySuffix`）；
-* 差异按**这一行之前**的那份清单比（`todoBaselines`，键是**调用 id** ——
-  查错了不报错，只会让每一行都显示成「首次记录」，所以有端到端用例钉着）；
-* 被拒的调用（本仓的复杂度闸门就会拒）走 `isError` 分支：**显示拒绝原因，不显示清单** ——
-  DSH 的 `todoDiffModel` 对 `isError` 直接返回 null，同一个立场；
-* 文案与 DSH 的中文原文一致：`任务` / `更新任务清单` / `已完成` / `进行中` / `待处理` /
-  `首次记录` / `与上次清单相比` / `旧清单不可用` / `清单没有变化`（`locales.ts:77-107`）。
+* 行几何与工具窄行同一套（`DisclosureRow`：24px / 16px 前导框 / 13px 标题），展开态用 `rowMemory` 记忆；
+* 摘要两半**故意分开**：`n/m 已完成 · <第一件进行中的事>` 可被省略号截断，`+N` 与差异摘要放在**不可省略**的一侧；
+* 差异按**这一行之前**的清单比（`todoBaselines`，键是**调用 id**；`hasMore` 时旧清单在未载入历史里，标「旧清单不可用」而不是「首次记录」）；
+* 被拒的调用走 `isError` 分支：显示拒绝原因（Markdown），不显示清单；
+* 文案与 DSH 中文原文一致：`任务` / `更新任务清单` / `已完成` / `进行中` / `待处理` / `首次记录` / `与上次清单相比` / `旧清单不可用` / `清单没有变化`（`lib/todoModel.ts`）。
 
-#### 输入卡正上方的计划面板（`TodoPanel`，DSH `skeleton/TodoPanel.tsx`）
+#### 输入卡正上方的计划面板（`TodoPanel`）
 
-位置也是照抄：DSH 把面板挂在 `conversation.input.dock` 槽上，而它渲染那个槽的地方
-正是**输入卡正上方**（`ConversationContent.tsx:155-161`：先 dock，再 `inputBar`）。
-Piggy 放在 `.pg-composer-card` 之前——真浏览器门禁按几何断言"面板底 ≤ 卡顶"，
-把它挪到下面就会红（实测过）。
+位置对齐 DSH `conversation.input.dock`：在 `.pg-composer-card` **之前**（`ui:startup` 的 todo 段按几何断言"面板底 ≤ 卡顶"，并检查宽度与卡一致）。几何：圆角 12px、`padding 6px 12px`、头部 `gap 10px`、标题 13px/24px + 500、进度 `flex:1` 省略号 13px/20px、来源徽标 11px、列表 `gap 8px` + `max-height 180px` 可滚、项内 `gap 10px` + 字形 16×16、内容 13px/20px 单行省略号。默认只露头部（进度可见），点开才展开列表。
 
-几何逐条对齐 DSH 的 `TodoPanel.module.css`：圆角 12px、`padding 6px 12px`、
-头部 `gap 10px`、标题 13px/24px + 500、进度 `flex:1` 省略号 13px/20px、
-列表 `gap 8px` + `max-height 180px` 可滚、项内 `gap 10px` + 字形 16×16、
-内容 13px/20px 单行省略号。两层"默认折起来"：面板默认只露头部一行（进度看得见），
-点开才展开列表。
-
-三处与 DSH 不同的地方（都是有意的）：
+两处与 DSH 有意的差异：
 
 | 项 | DSH | Piggy | 为什么 |
 |---|---|---|---|
-| 状态标记 | `StateDot`（done/ongoing/idle 三态圆点） | codicon 字形（✓/◐/○）+ `title` 状态名 | 本仓图标体系就是 codicon（docs/13），不引 DSH 的图标包 |
-| 清空后 | 面板消失 | 留一行"上一轮的任务清单已归档（新一轮开始）" | 用户看到计划"突然没了"会以为丢了；DSH 的 `turn/start` 清空是设计而不是故障 |
-| 来源标注 | 无 | 头部右侧一个小徽标（`条目`/`调用`/`实时`，链条走断时带 `?`） | 排障时"这份清单是从哪读出来的"必须一眼看得出（docs/15 规矩 30 的同一条纪律） |
+| 状态标记 | `StateDot` 三态圆点 | codicon 字形（✓ / ◐ / ○）+ `title` | 本仓图标体系是 codicon（10 §4） |
+| 来源标注 | 无 | 头部右侧小徽标（`条目` / `调用` / `实时`，链走断时带 `?`） | 排障时"这份清单从哪读出来"必须一眼看得出 |
 
-守卫：`src/test/todo-row.test.tsx`（8 条）、`todo-panel.test.tsx`（9 条）、
-`todo-transcript.test.tsx`（2 条，端到端跑两行写入，钉住基线的配对键）、
-`todo-model.test.ts`（21 条，含与 Rust 状态白名单的跨语言一致性）；
-真几何由浏览器门禁量（12 项断言 + 能力闸门的 4 项）。
+空清单行为与 DSH 一致：0 条 = 没有计划 → 面板不渲染；清空发生在下一轮开始（`turn/start`），已完成的清单在轮末保留。来源判定：`todo/write` 会话条目优先；没有条目时用 `todo_write` 调用参数；实时事件走 `call`/`realtime` 路径（`stores/todo.ts`）。守卫：`src/test/todo-model.test.ts`、`todo-row.test.tsx`、`todo-panel.test.tsx`、`todo-transcript.test.tsx`、`todo-store.test.ts`；`ui:startup` 量 todo 行/面板真实几何与能力闸门。
 
 ### 2.3 插件页（PluginsSection）
 
-版式对齐 DSH 的插件页（`client/ui-plugin-manager`）：**分组 → 卡片行 → 行内开关**，
-点名字展开详情。DSH 那一页在侧边栏（不在设置里），本仓放在设置左导航——放哪儿是次要的，
-重要的是**同一套卡片行语言**。
+版式对齐 DSH `ui-plugin-manager`：**分组 → 卡片行 → 行内开关**，点名字展开详情。三处有意差异：
 
-三处与 DSH 的**有意差异**：
+1. **按作用域分组**（本项目 / 全局 / pi 内置），分组顺序 = pi 的加载优先级；pi 的插件没有"官方/已安装"这一层，真正决定行为的是**哪份 settings.json**。
+2. **每一行展开后显示"状态是谁定的"**（`enabledBy`）：pi 的启停是 settings.json 中的 `-`/`+`/`!` 通配符或包的 `autoload`，不是布尔开关；同时显示路径、入口、加载顺序与替换关系。
+3. **不提供"打开 pi config TUI"**：pi 只有交互式 TUI 的 `/reload`，RPC 无对应命令；页头明说改动对**新开的会话**生效。若本项目 `.pi` 尚未被 pi 信任，页头警告并说明「本项目」组不会加载。
 
-1. **按作用域分组**（本项目 / 全局 / pi 内置），不是 DSH 的"官方 / 已安装"。
-   pi 的插件没有"官方"这一层，真正决定行为的是**哪份 settings.json**；
-   而 pi 的加载优先级恰好就是按这个排的（03 §2.15），分组顺序 = 加载顺序。
-2. **每一行都显示"状态是谁定的"**（展开后的第一项）。pi 的启用/停用是
-   `settings.json` 里的 `-`/`+`/`!` 通配符（或包的 `autoload`），**不是布尔开关**。
-   只给一个开关、不说依据，用户会以为开关说了算——于是"我明明开着，pi 却没加载"
-   永远查不出来（docs/15 规矩 30）。
-3. **不提供"打开 pi config TUI"**。DSH 有 HMR 可以热应用；pi 只有交互式 TUI 的 `/reload`，
-   RPC 没有对应命令。所以页头明说：改动对**新开的会话**生效。
-
-其余照搬 DSH 的做法：卡片的 48px 类型徽标框、一行省略的描述、尾部开关、
-危险操作用红色文字按钮、删除走确认弹窗、空态/加载态/错误态。
-
-**四类徽标**（颜色区分"我装的包"与"谁扔在发现目录里的文件"——这两者的删除方式、
-升级方式、以及 pi 会不会加载它都不一样）：
+**五类徽标**（决定能否启停/升级/如何删除）：
 
 | 徽标 | kind | 能否启停 | 能否升级 | 怎么删 |
 |---|---|---|---|---|
-| 插件包 | `package` | 是（写 `autoload`） | npm/git 可以 | `pi remove` |
+| 插件包 | `package` | 是（写 `autoload`） | 是（npm/git 的 `updatable` 行给「升级」） | `pi remove` |
 | 发现目录 | `discovered` | 是（写 `-路径`） | 否 | 移到回收站 |
 | 登记路径 | `path` | 是（写 `-路径`） | 否 | 取消登记（不删文件） |
-| pi 内置 | `builtin` | **否**（开关禁用） | 否 | 不能删 |
+| 命令行加载 | `cli` | 否（本次运行由命令行 `-e` 加载） | 否 | 不能删 |
+| pi 内置 | `builtin` | 是（写全局 settings 的 `-builtin:…`） | 否 | 不能卸载（可停用；可被自装扩展顶替） |
 
-**安装对话框**比 DSH 多一件事：**输入即校验**（`plugin_check_source`）。
-pi 的 `isLocalPath` 只看前缀，所以 `@scope/pkg` 这种裸包名会被当**本地路径**，
-实测报 `Path does not exist: …/@scope/pkg`——完全看不出要加 `npm:`。
-与其让用户在几分钟的 npm 失败之后才发现，不如打字时就指出并给出正确写法。
-
-**长任务**（安装/升级是分钟级的 npm/git 操作）走流式：命令立刻返回 `jobId`，
-输出按行推 `plugin:log:<jobId>`，界面在任务面板里显示原始输出。
-这么做的理由是**失败原因只在原始输出里**——网络、权限、依赖冲突只看退出码查不出来。
+**安装对话框**：来源输入即校验（`plugin_check_source`）——pi 的 `isLocalPath` 只看前缀，`@scope/pkg` 会被误当本地路径，界面在输入时指出并给出 `npm:` 写法；含 1-2-3 引导、可点示例、作用域选择。安装/升级/删除是分钟级任务：`plugin_run` 立刻返回 `jobId`，输出经 `plugin:log:<jobId>` 推流、`plugin:done:<jobId>` 结束；任务面板显示最后 12 行原始输出，可取消、可关闭；失败原因必须从原始输出看。守卫：`plugins-section.test.tsx`、`plugins-mock-shape.test.ts`、`plugin-contract.test.ts`、`settings-bundled-plugins.test.tsx`；`ui:startup` 的插件段。
 
 ### 2.4 会话标题生成与右键菜单
 
-**三个入口，一个动作**（都走 `session_title_generate`）：
+**三个显式入口，一个动作**（都走 `session_title_generate`）：侧栏会话行右键菜单、行上的 ✎ 图标、命令面板的「生成会话标题」/「重新生成会话标题」（作用于当前会话）。菜单文案随状态变（有名字 =「重新生成标题」，没有 =「生成标题」）；生成中图标转圈并禁用（生成是一次模型调用，不并发）。
 
-| 入口 | 位置 | 说明 |
-|---|---|---|
-| 会话行右键菜单 | 侧栏任意会话行 | 新建的一套菜单（见下） |
-| 行上 ✎ 图标 | 与改名/导出/删除同排 | 最常用的那一下 |
-| 命令面板 | `生成会话标题` / `重新生成会话标题` | 作用于**当前会话** |
+**第四个入口是自动的（默认开）**：新建的**空白会话**在第一轮**正常完成**后的第一次 `streaming → false` 上，由 `lib/autoTitle.ts` 发起一次 `session_title_generate`（成功走 `applySessionName` + `load()`，失败只 `console.warn`，不弹 toast）。候选只有新建会话；跳过历史会话、已改名、失败/中止的回合、已发起过的标签；开关在「通用设置 › 自动生成标题」（`auto_title`，默认 true），关掉只关闭自动，三个显式入口照旧。
 
-菜单文案随状态变：会话有名字时是「重新生成标题」，没有时是「生成标题」。
-生成中图标转圈并禁用（生成是一次模型调用，不该并发点两次）。
+生成标题会起一个一次性 pi 进程（`--no-session`，不写会话文件）；命令内部经只读临时 worker 调 `set_session_name` 把名字写回 `session_info`（与手工改名同一条路），前端拿返回的 `title`/`applied` 走 `applySessionName` + 列表刷新。标题模型/思考强度/字数上限都参与参数组装；失败不覆盖旧名，失败原因经 toast/日志暴露（自动路径不弹 toast）。
 
-**第四个入口是自动的（2026-12-10 用户要求，默认开）**：新建的**空白会话**在第一轮正常
-完成后的第一次 `streaming → false` 上，由 `lib/autoTitle.ts` 自己发起一次
-`session_title_generate`（成功走同一条 `applySessionName` + `load()` 漏斗，失败只
-`console.warn`、不弹 toast）。判据与跳过条件（历史会话、已改名、失败/中止的回合、已经
-发起过）在 03 §2.16「首轮结束后自动生成」；开关是「通用设置 › 自动生成标题」
-（`auto_title`，默认 true），关掉只关闭自动，上面三个显式入口照旧。
-
-**改名之后三处必须一致**（用户 2026-09-23 报："点击重新生成标题之后，上方的标题也要更新"）。
-同一个名字在界面上有**三个来源不同**的显示点，只改一处就是"左边变了、上面还是旧的"：
+**改名之后三处必须一致**：
 
 | 显示点 | 读的是 | 谁负责 |
 |---|---|---|
-| 侧栏那一行 | `session_list` 的 `name`（Rust 读会话文件） | 生成完 `load()` 重新拉列表 |
-| **上方的会话头部** | tabs store 的 `sessionName` | `applySessionName(path, name)` 推过去（`stores/tabs.ts`） |
-| 标签页标题 | dockview 面板自己的 `title`（打开那一刻定下） | `PgTab` 订阅 `sessionName` 后 `api.setTitle` |
+| 侧栏那一行 | `session_list` 的 `name`（Rust 读会话文件） | 生成/改名后 `load()` 重新拉列表 |
+| 会话头部 | tabs store 的 `sessionName` | `applySessionName(path, name)`（`stores/tabs.ts`） |
+| 标签页标题 | dockview 面板自己的 `title` | `PgTab` 订阅 `sessionName` 后 `api.setTitle` |
 
-两个实现要点：
+要点：生成标题（侧栏入口 + 命令面板）与重命名都调 `applySessionName` 这一个漏斗；`/name` 走 `pi_set_session_name` + `patch(tab, sessionName)` + `load()`，同样把三处一起更新；标签页标题在 `PgTab` 一处订阅，名字被清空时保留原标题；打开已命名会话时 `tab_create` 可省略名字，此时名字从 pi 的 `get_state.sessionName` 取（Rust `session_name_of` 读会话文件最新 `session_info`），拿不到就按"第一条用户消息"回落，与侧栏一致。
 
-- **只有一个漏斗**：生成标题（侧栏两条入口 + 命令面板）与重命名、`/name` 都必须调
-  `applySessionName`。分头各写一遍，迟早有一条忘了推 —— 而忘了推的症状是静默的
-  （侧栏明明变了）。命令面板那条（`generateTitleForActiveTab`）与侧栏那条各有单测。
-- **标签页标题**在 `PgTab` 里跟着 store 走，而不是在每个改名入口各写一次 `setTitle`：
-  那是唯一一处订阅会话名的标签渲染点，一处就兜住所有路径。名字被清空时保留原标题。
-- 后端还有一个来源：打开**已命名**的会话时，`tab_create` 允许不给名字，此时名字要从
-  pi 的 `get_state.sessionName` 取（Rust `session_name_of`，pi 读的是会话文件里最新一条
-  `session_info`）。少了这条兜底，打开一个已命名的会话拿到的是 `null`，上方标题就退回
-  "第一条用户消息"，与侧栏对不上（mock 以前在这里硬写一个假名字，**比真机宽松**，
-  于是这条在门禁里永远看不见 —— 已改成照抄宿主：没有名字就是 `null`）。
+**右键菜单（`ContextMenu`）**：portal 到 `document.body`；先按原坐标渲染再量尺寸、贴边内收（右下角右键向左上翻）；焦点等测尺寸那一帧之后（首帧 `visibility: hidden`，隐藏元素 `focus()` 会静默失败）；打开即聚焦，↑↓ 跳过禁用项，Enter 选中，Home/End 到两端，Escape 关闭；点外部 / 滚动 / 改窗口大小关闭。菜单项：打开会话、生成/重新生成标题、看看会拿什么去生成、重命名、导出 HTML、删除会话。
 
-**右键菜单（`ContextMenu`）**是 Piggy 的第一套：之前会话行只有三个悬停图标，
-再加一个就挤成一片。三条实现要点都是"坏过一次才知道"的：
+**「标题素材预览」**不调用模型，列出取材方式、会用哪个模型（真正会被调用的那个：设置覆盖 > 会话最后一次模型）、思考强度、会送出去的消息；显示模型来源是"设置里指定的"还是"会话自己最后一次用过的"；没有用户文字消息时明说"生成出来会是瞎编的"。
 
-1. **portal 到 `document.body`**——会话行在可滚动的侧栏里，留在原地会被 `overflow` 裁掉；
-2. **贴边内收**：菜单宽度取决于最长那条文案，所以先按原坐标渲染再量尺寸再挪
-   （右下角右键时必须往左上翻，而不是被视口切掉一半）；
-3. **焦点要等测尺寸那一帧之后**：第一帧是 `visibility: hidden` 的，而
-   **隐藏元素 `focus()` 会静默失败**——菜单看着正常、键盘却完全用不了。
-   jsdom 里 focus 不做可见性判断，所以这条只有浏览器门禁能量得到。
-
-键盘：打开即聚焦、↑↓ 移动（跳过禁用项）、Enter 选中、Home/End 到两端、Escape 关。
-鼠标能做的事键盘也要能做。
-
-**「标题素材预览」**（菜单里的「看看会拿什么去生成」）不调用模型，只列出取材方式、
-会用哪个模型、**思考强度**、以及会送出去的那几条消息。它是排查入口：标题不满意时第一个
-要问的就是"它到底看到了什么"，没有这个界面就只能去翻会话 JSONL 再猜。
-"会用哪个模型"显示的是**真正会被调用的那个**（设置覆盖优先），并注上是"设置里指定的"
-还是"会话自己最后一次用过的"——两者改法完全不同。
-会话里一条用户文字消息都没有时，明说"生成出来会是瞎编的"。
-
-**设置**（「通用设置」> 会话标题）：字数上限（默认 25）、取材方式（第一条 + 最近几条）、
-**标题模型**（下拉，数据来自 `title_model_options`）、**思考强度**（下拉）。
-两处细节都是"看起来能用、实际没用"那一类，所以各有明确的界面行为：
-
-- 模型下拉按 provider 分组，第一项是「跟会话自己的模型」（= 清掉覆盖）。
-  选了不支持推理的模型时，思考强度**禁用并写明原因**——pi 会把不支持的档位静默降级成
-  `off`，界面不禁用就等于骗人。选了档位时另有一行说明"pi 还会按模型声明的能力再收敛一次"
-  （实测没声明的模型里「极高/最大」都发成 `high`，见 03 §2.16）。
-- 列表**拉不到时退回手动输入**（`provider/modelId`），并把原因与原话显示出来：
-  pi 没配密钥、或它换了表格格式，界面上看到的必须分别是这两件事，而不是一个空下拉。
-  以前这里就是自由输入框，改下拉之后这条路不能断——否则"pi 没列出来的模型"再也填不进去。
-
-**这一行的宽度是弹性的**（`.pg-title-model` / `.pg-title-thinking` / `.pg-title-manual`）：
-最初写的是固定 320 + 168，加上标签与「手动输入」共约 647px，而 **1180 宽的窗口里
-设置页内容区只有 531px** —— 第二个下拉被挤到下一行，第一行右边留一大片空白
-（用户截图里的形状）。现在按 `flex-basis` + `min/max` 给：宽窗口长到上限、
-窄窗口一路缩到 min，缩到 min 还放不下才整体换行。真机量出来的结果：
-
-| 窗口宽 | 内容区 | 模型 | 思考 | 行数 |
-|---|---|---|---|---|
-| 1440 | 692 | 260 | 140 | 1 |
-| 1280 | 593 | 260 | 140 | 1 |
-| **1180** | 531 | 243 | 140 | **1** |
-| 1100 | 481 | 193 | 140 | 1 |
-| 1024 | 434 | 224 | 140 | 2（「手动输入」单独一行） |
-| 900 | 357 | 260 | 140 | 2（思考 + 按钮） |
-
-换行本身交给 `flex-wrap`（用户接受"屏幕小就换行"），但要求**任何宽度都不横向溢出、不压扁**：
-标签 `flex: none` 且不折行、链接按钮 `flex: none`。这三条几何都有门禁核对
-（1280 / 1180 / 900 三个宽度各量一次）——jsdom 里 `getBoundingClientRect` 全是 0，
-只有真浏览器量得出来（docs/15 规矩 32）。
+**标题设置**（「通用设置 › 会话标题」）：字数上限（默认 25，硬上限 205）、取材方式、标题模型下拉（按 provider 分组，首项空值 =「跟会话自己的模型」= 清掉覆盖）、思考强度下拉。选了不支持推理的模型时思考强度禁用并写明原因；选了档位时说明 pi 还会按模型能力再收敛一次。模型列表拉不到时自动退回手动输入（`provider/modelId`），把原因与原话显示出来（不能只剩一个空下拉）。这一行用弹性宽度：模型/手动输入 `flex: 1 1 180px; min-width: 168px; max-width: 260px`，思考 `flex: 0 1 140px; min-width: 116px; max-width: 150px`，标签与链接按钮 `flex: none`；窄时整体换行，任何宽度都不横向溢出、不压扁（`ui:startup` 在 1280 / 1180 / 900 三个宽度量）。守卫：`session-title.test.tsx`、`session-title-shape.test.ts`、`settings-title-picker.test.tsx`、`auto-title.test.ts`、`session-name-sync.test.tsx`。
 
 ### 2.5 「关于 Piggy 与许可」（`AboutDialog`）
 
-**三个入口，一个动作**（都只把 `uiStore.aboutOpen` 置真）：
+**三个入口，一个状态**（都只把 `uiStore.aboutOpen` 置真，界面只有一处）：系统菜单（macOS App 菜单「关于」正下方，其它平台 Help；Rust 发 `app:open-about` 并先亮窗口）、命令面板「关于 Piggy 与许可」（分类「应用」）、侧栏品牌行的版本号按钮。
 
-| 入口 | 位置 | 说明 |
+内容对着 GPL 要求逐条来：版权行、无担保声明（警告色）、许可名与 `GPL-3.0-or-later`、指向 gnu.org 的链接、第三方组件表（组件/许可/版权人/用在哪）、以及 **GPLv3 全文**；数据经 `legal_notices` 按需拉取（版本/全文/第三方表来自 Rust，不前端写死）。底部「复制全部」把这一整套（含全文）写进剪贴板，复制失败明确报错。
+
+两条几何约束：全文区**自己不限高**，滚动交给对话框正文（`Modal.styles.body.maxHeight = 60vh`、`overflow:auto`），避免两层滚动条，也避免 674 行全文把底部按钮顶出视口；`destroyOnHidden` 让关闭的 Modal 不留在 DOM（否则插件页安装对话框按 `[role="dialog"]` 找元素会先选中它，且 35KB 全文白挂 DOM）。守卫：`about-dialog.test.tsx`、`license.test.ts`；`ui:startup` 关于段。
+
+### 2.5b 转录的垂直节奏
+
+转录的间距统一挂在**容器**上（`gap` / 行容器的 `margin-block`），不要挂在子元素的兄弟选择器上——窄行自己有 `margin: 0`，兄弟选择器写出的间距会被顶掉；同一种行只允许一处写间距。
+
+| 边界 | 间距 | 实现 |
 |---|---|---|
-| 系统菜单 | macOS：App 菜单「关于」正下方；其它平台：Help | Rust 发 `app:open-about`，先把窗口亮出来 |
-| 命令面板 | `关于 Piggy 与许可`（分类「应用」） | 键盘用户 |
-| 侧栏版本号 | 品牌行那颗 `v0.1.0` 徽标（改成了按钮） | 鼠标用户最自然的入口 |
-
-内容对着 GPL 要求逐条来：版权行、无担保声明（用警告色，它不是装饰）、许可名与
-`GPL-3.0-or-later`、指向 gnu.org 的链接、第三方组件表（组件/许可/版权人/用在哪）、
-以及 **GPLv3 全文**。底部「复制全部」把这一整套（含全文）写进剪贴板——
-复制失败会明确报错，不假装成功。
-
-两条几何约束（都是"撑爆了就等于没有"）：
-
-* 全文区**自己不限高**，滚动交给对话框正文（`Modal.styles.body.maxHeight = 60vh`）——
-  两层滚动条会让人滚到一半不知道在滚哪个；而全文直接铺开又会让模态高过窗口
-  （实测 1280×860 下 879px），底部按钮被推到视口外；
-* `destroyOnHidden`：antd 默认把关闭的 Modal 留在 DOM 里。插件页的安装对话框是按
-  `[role="dialog"]` 找元素的，留着的这个会**先被选中**——门禁当场红在插件页那一段
-  （拿到的是空字符串）。顺带也不再让 35KB 全文一直挂在 DOM 上。
-
-### 2.5b 转录的垂直节奏（2026-09-24 统一）
-
-用户报"输出有时候行间距很大，有时候很小"。根因是**间距写在谁身上**不统一：
-
-| | 修之前 | 现在（= DSH） |
-|---|---|---|
-| 转录行之间 | `.pg-message` 16px、`.pg-user-row`/`.pg-compaction` 各写各的 → 同一屏里 **16px 与 32px 交替** | 所有行统一 `margin-block: 6px`（相邻两行 **12px**）= DSH 的 response flow gap |
-| 助手正文里：正文 ↔ 窄行 | `> * + * { margin-top }` 被 `.pg-trow { margin: 0 }` 顶掉 → **0px**（正文贴着工具行） | `gap: 6px` 打底 + 正文 `.pg-md { margin-block: 6px }` → **12px** |
-| 助手正文里：窄行 ↔ 窄行 | 同上，时而 0 时而 16 | **6px**（DSH 的 process flow gap） |
-| 改动文件卡片 | — | 4px（DSH `.card { margin-top: 4px }`） |
-| 消息操作行 | — | 16px（DSH `.actions { margin-top: 16px }`） |
-
-两条纪律：**间距挂在容器上（`gap`），不要挂在子元素的兄弟选择器上**（窄行自己有
-`margin: 0`，兄弟选择器写的间距会被顶掉）；**同一种行只许有一处写间距**。
+| 相邻转录行 | 12px | `.pg-vrow > * { margin-block: 6px }` |
+| 助手正文 ↔ 正文/窄行 | 12px | `.pg-assistant-body { gap: 6px }` + `.pg-assistant-body > .pg-md { margin-block: 6px }` |
+| 窄行 ↔ 窄行 | 6px | 同上 `gap`（DSH process flow gap） |
+| 消息操作行 | 16px | `.pg-actions { margin-top: 16px }` |
+| 改动文件卡片 | 8px | `.pg-changedfiles { margin-top: 8px }`（DSH r18 / 60px 头部 / 40px 图标砖） |
 
 ### 2.6 会话预览滚动条（`TurnRail`）
 
-主会话区一侧的**固定间距刻度梯**：一条刻度 = 一轮对话（用户提问 + 它的回答），
-**覆盖整段会话**——没载入的那些画成更短更暗的实心刻度并可点击（换窗过去，§2.1.1）。
-梯子比可视带宽时在内部滚动；跟随照抄 DSH：当前刻度跑出渐隐带（上下各 24px）时
-把它**居中**（平滑滚动，尊重 `prefers-reduced-motion`），在带子里则一动不动。
-参数与状态全部照抄 DSH `ui-chat/src/client/chat/TurnNavigator`（docs/12 §3）：
+主会话区一侧的**固定间距刻度梯**：一条刻度 = 一轮对话，**覆盖整段会话**。`mergeRailItems(outline, rows)` 把 `session_outline` 给出的整段轮廓与已载入的转录行合并：已载入行覆盖对应轮次（带行下标），未载入的刻度保留锚点与预览文字，轮次号是全会话绝对编号；没有轮廓时退化为只画已载入部分。刻度少于 2 条时不渲染。
+
+参数与状态对齐 DSH `TurnNavigator`（docs/12 §3）：
 
 | 状态 | 形状 | 颜色 |
 |---|---|---|
 | 静息 | 20×2px，`scaleX(0.6)` | `--pg-border-l4` |
 | 悬停 / 聚焦 | `scaleX(0.9)` | `--pg-fg-caption` |
-| **当前读到的这一轮** | `scaleX(1)`（满宽） | `--pg-fg`（最亮） |
+| **当前读到的这一轮** | `scaleX(1)`（满宽） | `--pg-fg` |
 | 键盘焦点 | `scaleX(1)` + 品牌色 + 细环 | `--pg-brand` |
+| 未载入（分页） | `scaleX(0.4)` + `opacity 0.6` | `--pg-border-l4`；悬停转 `--pg-fg-caption` + `scaleX(0.9)` |
 
-刻度间距 **10px 固定**（不按文档长度比例）：按比例画的话，一轮很长的回答会把后面
-所有刻度挤成一堆。梯子比可视带高时**在梯子内部滚动**（最大 420px），两端用 24px 渐隐
-提示还能滚。悬停弹出预览框（标题=用户消息、正文=回答摘要，300×100），排版与行数上限**照抄 DSH 的
-两个 font 令牌**：标题 `--dsw-font-xs-strong-13` = **500 13px/20px**、正文
-`--dsw-font-xxs-12` = **12px/18px**（Piggy 侧是 `--pg-fs-13/--pg-lh-13` 与
-`--pg-fs-12/--pg-lh-12`）；标题 clamp 1 行、正文 clamp 3 行（超出显示省略号）。
-⚠️ 这四个数是**自洽**的：`10 + 20 + 4 + 3×18 + 10 = 98 ≤ 100`（容器 max-height）。
-只写 `font-size` 而漏掉行高，行高会继承正文的 24px → 内容 120px > 100px，
-**第三行连同省略号被父容器切掉**，看起来就像"overflow: hidden 硬切"
-（用户报的正是这个）。这条算式在 `turn-rail.test.tsx` 里从真 CSS 读数核对，
-渲染结果由门禁在真布局里量（正文恰好 3 行、容器不裁内容）。
-
-**指针离开整条梯子时预览框要消失**（刻度只有 10px 高，指针从一条移到另一条会重设预览，
-所以"移出整块"是唯一的清空路径——漏了它预览会一直挂着，docs/15 规矩 47）；
-点击跳到那一轮；当前刻度**跟着滚动走**并在梯子内居中（指针停在梯子上时不抢）。
-
-**左右两档只差一个属性**：`.pg-rail-at-left` 把刻度改成左对齐、预览框翻到右侧
-（否则预览会盖住正文）。CSS 里两组规则各自镜像，组件只有一份。
-
-> ⚠️ 这两个类名是 `pg-rail-at-*`，**不是 `pg-rail-left`/`pg-rail-right`**（2026-09-25 改）。
-> `pg-rail-left` 早被**折叠后的侧栏图标轨**占了（§1.2 左视图轨，56px 宽、flex 列、
-> 侧栏底色 + 右边框）。左置时那个 nav 同时命中两条规则、后出现的侧栏那条赢：实测
-> nav 变成 **56px 宽的深色竖条**（正文左边一条黑带），里面的 `.pg-rail-scroll` 在
-> flex 列里宽度塌成 **0** —— 刻度一根都看不见、点不到，预览框也弹不出来
-> （用户报："如果会话预览滚动条设置为左边，显示就会很奇怪，有错误"）。
-> 右置时看不出任何异常，所以这条只有真的切到左边才量得到：门禁第 15b 段就是这么量的。
-
-**布局**（用户明确的约束）：开启时**两侧同时**加 44px 留白
-（`--pg-rail-clearance`），刻度梯（28px 宽、贴边 12px）落在这段留白里——
-正文列因此**仍然居中**于转录容器。门禁在真布局里量这件事：
-右置与左置下 `|正文列中心 − 转录中心| ≤ 12px`（实测 0px），且刻度梯与正文列不重叠。
-
-**数据来自整段历史**：Piggy 打开会话时一次性 `hydrate` 全部消息（没有分页），
-所以刻度天然覆盖从头到尾每一轮——不需要 DSH 那套"宿主侧 outline 投影 + 未加载锚点"
-（它们是为历史分页服务的：点未加载的刻度要先翻页）。等哪天做了"加载更早"，
-`turnRailItems.ts` 要跟着加 anchor 概念。
-
-**当前轮次怎么算**：取**阅读线**（视口顶部往下 1/4，最多 120px）所在的那一轮；
-滚到底部直接取最后一轮。用视口正中会在长回答上乱跳；贴顶太灵敏。
+- **几何**：刻度间距固定 10px（不按轮次长度比例）；上/下各 6px inset；梯子宽度 28px、贴边 12px；高度 = 转录可视带高度 − 64、上限 420px；两端 24px 渐隐；内部可滚并隐藏滚动条；用 `@tanstack/react-virtual` 只渲染可视刻度。量的是 `.pg-transcript-wrap`（转录带），**不能量 `.pg-rail` 自己**（梯子高度由这次测量决定，会自触发循环）；观察者走 `lib/resizeWatch` 共享实例，且只在新值不同时 setState。
+- **跟随**：照 DSH `scrollToIndex(activeIndex, 'if-needed')`——只在当前刻度跑出渐隐带（上下各 24px）时把它**居中**（平滑滚动，尊重 `prefers-reduced-motion`），在带子里不动；首次拿到非零高度时无条件居中一次。指针停在梯子上时不抢滚动。
+- **预览框**：悬停/聚焦刻度弹出（标题=用户消息，正文=回答摘要），固定 300×100（窄窗口宽取 `min(300px, 34vw)`），排版用 DSH 两个 font 令牌：标题 `500 13px/20px`、正文 `12px/18px`（`--pg-fs-13/--pg-lh-13`、`--pg-fs-12/--pg-lh-12`）；标题 clamp 1 行、正文 clamp 3 行；算式 `10 + 20 + 4 + 3×18 + 10 = 98 ≤ 100` 自洽。指针离开整条梯子时清空预览（`onPointerLeave`）。
+- **预览文本**：`turnRailItems.ts` 从 user 行取提问、从其后 assistant 文本取回答，压成一行并截断（`PROMPT_MAX = 80`、`RESPONSE_MAX = 160` 字符；空回答不占正文位）。
+- **交互**：点击已载入刻度 → 滚到那一轮；点击未载入刻度 → 标记 busy（脉冲）→ `loadWindowAt` **换窗**到目标页并落位（随后出现「回到最新」，§2.1.1）；当前刻度跟着滚动走。
+- **两档布局**：`data-rail-side`（`left` / `right` / `off`，来自 `PerfConfig.transcript_rail`，默认 `right`）同时作用于 `.pg-workspace` 下的转录与输入卡。开启时**两侧同时**加 44px 留白（`--pg-rail-clearance`），刻度梯落在留白内、正文列仍居中；`ui:startup` 量右置/左置下 `|正文列中心 − 转录中心|` 与不重叠。类名是 **`pg-rail-at-left/right`**，**不是** `pg-rail-left`——后者是折叠侧栏轨（`SidebarRail` 的 56px 列），同名会让刻度梯继承错误宽度与 flex 布局。
+- **当前轮次**：`activeTurnOf` 取**阅读线**（视口顶部往下 `min(120, height/4)`）所在那一轮；贴底时取**已载入窗口**的最后一条已载入刻度（换窗到中间时下面还有未载入的更新轮次，不能取整个列表最后一条）。跟随意图而非瞬时几何决定，避免流式时在"最新"与"阅读线"之间逐帧翻转。
+- 守卫：`src/test/turn-rail.test.tsx`（CSS 行高/预览算式）、`transcript-rail.test.tsx`；`ui:startup` 的刻度梯段（含左置、未载入跳转、分段锚点）。
 
 ### 2.1 SessionWorkspace（会话 tab 内部）
 
-
 ```
-<SessionWorkspace>                   每 tab 一个，非活动 tab 卸载 DOM、保留 store
- ├─ <SessionHead/>               标题 + 右侧操作（仿 DSH §4 B1）
- │   └─ <OpenInApp/>             「打开方式」分裂胶囊（DSH ui-open-in-app）：
- │                               数据 = 宿主白名单目录；渲染 = <OpenTargetButton kind="directory">：
- │                               主按钮 = 上次用过的应用（图标 + 名字）→ 直接打开当前 cwd；
- │                               箭头 = 本机全部可用应用（真实图标，宿主抠出来的）。
- │                               宿主没解析出任何应用 / 会话没有 cwd → 渲染 null（不留死按钮）。
- │                               可用列表每页只读一次，上次选择跨重启记住（03 §2.11）
- ├─ <Transcript/>                自研：虚拟化容器 + 分页 + 贴底跟随（§2.1.1）
- │   ├─ 「加载更早」/「载入历史…」  分页按钮（hasMore 时才有，贴在内容流顶端）
- │   ├─ <TurnGroup/>             回合分组（虚拟行）
- │   │   └─ <MessageView/>       自研：按消息类型分发
- │   │       ├─ <TextBlock/>     <ThinkingBlock/> <ToolCard/> <ImageBlock/>…
- │   │       ├─ 压缩行            文件里的 `compaction` 条目（DSH 的「上下文已压缩」）
- │   │       └─ （流式的那一行就是上面这一行：`live` 槽位装着还没落定的块）
- │   │       ├─ 提示行            正在重试模型请求 / 正在压缩（§2.1.2）
- │   │       └─ （流式的那一行就是上面这一行：`live` 槽位装着还没落定的块）
- │   ├─ 「回到底部」              离开底部才出现的 34px 圆形按钮（DSH `chat.toBottom`）
- │   └─ <TurnRail/>              会话预览滚动条（§2.6；左右/关三态）
- └─ <Composer/>                  自研 + antd Upload 粘贴/拖拽
+<SessionWorkspace>                  每 tab 一个；dockview 非活动面板保留 React 树、DOM 摘出
+ ├─ <SessionHead/>                  标题（sessionName → 首条用户消息 → cwd 基名·新会话）
+ │                                  + 终端按钮 + <OpenInApp/> + 更多（暂禁用）
+ │   └─ <OpenInApp/>                「打开方式」分裂胶囊：主按钮=上次用过的应用→打开当前 cwd；
+ │                                  箭头=本机可用应用（真实图标）。数据=宿主白名单目录；
+ │                                  无应用或无 cwd 时返回 null；选择跨重启记住（03 §2.11）
+ ├─ 二级页签：对话 | 轨迹            局部 state；轨迹见 §1.10
+ ├─ 扩展 Widgets 槽位                uiStore.widgets[tabId]（当前没有写入者，空则不渲染）
+ ├─ <Transcript/>                   虚拟化 + 分页 + 贴底跟随（§2.1.1）
+ │   ├─ 「加载更早」/「载入历史…」       hasMore 时贴在内容流顶端
+ │   ├─ 虚拟行 → <MessageView/>       文本/思考/工具/图片/压缩/提示/清单/提问
+ │   ├─ <RunningStatus/>              streaming 时在内容流末尾（§2.1.9）
+ │   ├─ <ChangedFiles/>               回合尾（closed 的回合）改动卡片（§2.1.3）
+ │   ├─ 「回到底部」/「继续往下」「回到最新」 底部动作（§2.1.1）
+ │   └─ <TurnRail/>                  刻度梯（§2.6）
+ └─ <Composer/>                      输入卡 + dock（§7）
+     ├─ <TodoPanel/> <QueueDock/>    输入卡上方（§2.1.4、§7.3）
+     ├─ 卡内：textarea、斜杠补全、+ / PermissionPicker / ModelPicker / 主键
+     └─ 卡下 dock：<SessionStatusLine/> + <ContextMeter/>（§1.2）
 ```
 
-> ⚠️ 这张树里原先写着 `<CompactorBanner/> <RetryToast/>`（生命周期横幅）。2026-09-25 起
-> **没有了**：会话级的状态是转录里的**一行**（§2.1.2），应用顶部那条 banner 只留给
-> 应用级的事（启动失败、worker 反复崩溃）。
+- **会话级状态不设全局横幅**：正在重试/正在压缩是转录里的行（§2.1.2），应用顶部 banner 只留给应用级的事。
+- **语言判定只有一处**：预览与语法高亮走 `features/common/monaco-langs.ts::langForPath`（扩展名 + 整文件名 → Monaco 语言 id，逐门懒加载）；加语言 = 改这一处。`FilePreview` 的头部、语言条、二进制占位都从这里取。
+- **打开会话标签是幂等的**：`openSessionTab` 先按 **`params.tabId`** 找面板（不能拼 `session:<tabId>`——布局恢复后面板 id 与 tabId 会分叉），已有则聚焦；`ensureTab` 对已登记的 tab 不重跑 `loadTail`（否则 `hydratePage` 会把已渲染转录洗掉）。快速连点两次走同一个 `tabId` 时，`addPanel` 的重复 id 由这层挡住。
+- **`SessionHead` 不放模式胶囊**：权限档位在 Composer 工具行（§7）；头部只有标题、终端按钮、「打开方式」与暂禁用的「更多」。标题回落顺序：`sessionName` → 首条用户消息（截 60 字符）→ `cwd 基名 · 新会话` → `新会话`。扩展 Widgets 仅当 `uiStore.widgets[tabId]` 非空时渲染在二级页签与转录之间，支持多行纯文本（当前尚无写入者，见 §1.6）。
+- **antd 边界**：`features/chat/**` 整体禁 antd，见 §2。
 
-**语言判定只有一处**：预览的语法高亮走 `features/common/monaco-langs.ts::langForPath`
-（按扩展名 + 整文件名 → Monaco 语言 id，逐门懒加载）。`FilePreview` 里曾经还有一张 16 项的本地表，
-于是 `.rs`/`.java`/`.toml`/`Dockerfile` 这类**语言表里明明有**的文件在界面上是"语言条写着 plaintext、
-正文一行不上色"（docs/15 规矩 25 那类静默降级）。加语言 = 改 `monaco-langs.ts` 一处。
+### 2.1.0 转录的代码分工
 
-**打开会话标签是幂等的**（`EditorArea.openSessionTab`）：面板 id 就是 `session:<tabId>`，
-所以"已经有一个 `params.tabId` 相同的面板"等价于"这个会话开着" → 聚焦返回，不再 `addPanel`。
-为什么非在**这里**挡：`createTabGuarded` 的去重会让快速连点两次的调用拿到**同一个快照**
-（同一个 tab_id），两次都会走到这里 —— 而 dockview 的 `addPanel` 见到重复 id 是直接抛
-（`dockview-core:17360`），用户看到的是
-`dockview: panel with id session:<uuid> already exists`（2026-09-23 报）。
-按 `params.tabId` 找而**不拼面板 id**：布局恢复后面板 id 与 tabId 会分叉。
-`ensureTab` 里同理 —— "装过就不再装"（`loadTail` → `hydratePage` 会重置该标签的消息）。
+| 文件 | 职责 |
+|---|---|
+| `features/chat/Transcript.tsx` | **薄视图**：行源（store 的 `ids`）→ TanStack Virtual → `Row`/`MessageView`；回合折叠计划与 `ChangedFiles` 聚合；`RunningStatus` 与刻度梯挂载；内容层 `ResizeObserver` 绑定；折叠变化后的行高/`top` 同步 |
+| `features/chat/useTranscriptScroll.ts` | **决策**：`TranscriptReading` 类 + hook——跟不跟、采样、读者锚点、翻页/跳轮、reconcile；不直接写 `scrollTop` |
+| `features/chat/transcriptViewport.ts` | **DOM 属主**：滚动监听、几何读写、落点记忆 `observation`、读者锚点还原、翻页补偿、内容层 ResizeObserver、`RowGeometry` 适配 |
+| `features/chat/scrollFollow.ts` | **跟随控制器**：`ScrollFollow` 类（`following` / 阈值 / 未落地平滑滚动 / `movedByReader` 采样） |
+| `features/chat/transcriptScroll.ts` | **纯几何**：`FOLLOW_THRESHOLD_PX = 25`、`scrollTopAfterPrepend`、读者锚点口径与钳制 |
+| `features/chat/turnRailItems.ts` | **刻度数据**：`buildRailItems` / `mergeRailItems` / `activeTurnOf` / `findRowIndexByOffset` |
+| `lib/rowMemory.ts`、`stores/turnFold.ts`、`lib/readingPosition.ts` | 行展开态记忆（跨虚拟化卸载）、折叠开合记忆（按文件偏移）、跨重启阅读位置（§2.1.7） |
 
-**antd 边界铁律**（01 §3.4）：`Transcript` 子树（除横幅类一次性组件）、`TabStrip`、`ViewRail`、`StatusBar`、`CommandPalette` 禁止引入 antd 组件；代码评审以 lint 规则固化（`no-restricted-imports` 按目录白名单，08 §4）。
-### 2.1.0 转录的代码分工（2026-09-24 重整）
+两条不变量：**决策层不写 `scrollTop`**（只有 `TranscriptViewport` 写），**视图层不认识"跟随"**（只有一个 `following` 布尔与几个回调）。行源只有一份 `ids`；折叠与分页都不改行下标。守卫：`transcript-live.test.tsx`、`transcript-page.test.tsx`、`transcript-scroll.test.ts`、`row-disclosure.test.tsx`、`row-memory.test.ts`、`resize-watch.test.tsx`。
 
-`Transcript.tsx` 曾经是一个 730 行的组件，里面同时住着五套机制：虚拟化容器、实时块挂载点、
-分页装载、贴底跟随状态机、刻度梯宿主。每一套都是为某一个具体 bug 打的补丁
-（`pinnedTopRef` / `pinnedHeightRef` / `readerGestureRef` / `readerUpRef` / `attachLive`），
-合起来没人能说清"现在到底跟不跟"。现在按 DSH 的分层拆成四个文件，各自只有一个职责：
+### 2.1.2 会话内提示行（`NoticeRow`）
 
-| 文件 | 职责 | DSH 对应 |
+会话级提示是**转录里的行**（`role: 'notice'`，进 `ids`/`byId`），不是应用顶部横幅：位置在会话里、只属于该会话。
+
+| 状态 | 形状 | 来源 |
 |---|---|---|
-| `features/chat/Transcript.tsx` | **薄视图**：行源（store 的 `ids`）→ 虚拟化 → `Row`/`MessageView`；按钮与刻度梯 | `ChatView.tsx` |
-| `features/chat/useTranscriptScroll.ts` | **决策**：跟不跟、读到哪一行、翻页/跳轮的时序（`TranscriptReading` 类 + 一个 hook） | `use-chat-scroll.ts` + `use-chat-reading.ts` + `use-chat-navigation.ts` |
-| `features/chat/transcriptViewport.ts` | **DOM 属主**：监听器、几何、读者锚点、翻页补偿（`TranscriptViewport` 类） | `use-chat-viewport.ts` |
-| `features/chat/scrollFollow.ts` | **跟随控制器**：`following` / 阈值 / 未落地的平滑滚动（`ScrollFollow` 类，纯逻辑可单测） | `use-scroll-follow.ts` |
-| `features/chat/transcriptScroll.ts` | **纯几何**：容差、锚点口径、高度差兜底 | （DSH 无独立文件） |
-
-两条不变量：**决策层不写 `scrollTop`**（只有 `TranscriptViewport` 写），
-**视图层不认识"跟随"**（只有一个 `following` 布尔与三个回调）。
-
-### 2.1.2 会话内提示行（`NoticeRow`，2026-09-25）
-
-用户："本会话内的提示，比如重试中这种，不要展示全局，展示在会话内即可。"
-
-此前 `auto_retry_start` / `compaction_start` 写的是 `messagesStore` 的一条
-`tab.banner` 字符串，由 `AppFrame` 渲染成**应用顶部的全局横幅**（另有一条同文案挂在
-输入框上方）。后果是"我在看 B 会话，顶部却在报 A 会话正在重试"，而且那条横幅与它
-描述的那一轮**没有任何位置关系**。
-
-现在它们是**转录里的行**（`role: 'notice'`，进 `ids`/`byId`）：
-
-| 状态 | 形状 | DSH 对应 |
-|---|---|---|
-| 正在重试模型请求 | `<details>`：扫光的一行状态（`正在重试模型请求（2/3） · 4s`）+ 展开看「重试延迟 / 失败原因」 | `MessageItem.tsx` 的 `ModelRetryItem` |
-| 正在压缩上下文 | 与工具行同一套窄行（`DisclosureRow` + `running` 扫光），摘要 `正在压缩…` | `GenericCommandCard`（`runningSummary`） |
+| 正在重试模型请求 | `<details>`：扫光的一行状态（`正在重试模型请求（2/3） · 4s`）+ 展开看「重试延迟 / 失败原因」 | `auto_retry_start/end` |
+| 正在压缩上下文 | 与工具行同一套窄行（`DisclosureRow` + `running` 扫光），摘要 `正在压缩…` | `compaction_start/end` |
+| 扩展报错 | 错误色 `<details>`：`扩展报错` + 来源扩展名 + 首行摘要 + 完整错误；同源多次只累计 `×N`；不自动消失 | `extension_error`、启动失败 stderr |
 
 三条纪律：
 
-1. **每类提示只占一行**（行 id 是固定的 `notice:retry` / `notice:compaction`）：
-   `auto_retry_start` 每次重试都发一遍，按事件 push 会在转录尾部堆出一串化石。
-2. **位置就是它在会话里的位置**：行进 `ids`，于是重试之后新起的那条流式行自然排在
-   它**后面**（DSH 的 `model-retry` 也是会话流里的一个节点）。渲染在"转录尾部"是不够的
-   ——那时新起的流式行会插到提示行前面，读起来像"先回答、后重试"。
-3. **结束即撤**：`auto_retry_end` / `compaction_end` 撤掉对应行；`agent_settled`
-   **兜底全撤**（pi 在 worker 崩/被毙时给不出 end 事件，不兜底就会留下"正在重试"的化石）。
-   重试倒计时按 DSH 口径：**以这一行第一次渲染为零点**（宿主事件时间与 `Date.now()`
-   可能不同源），250ms 一跳、走到 1s 停表、向上取整。
+1. **每类提示只占一行**（行 id `notice:retry` / `notice:compaction` / `notice:extension:<source>`）：重复事件更新同一行，不堆化石；扩展错误按来源去重并累计次数。
+2. **位置就是它在会话里的位置**：行进 `ids`，重试后新起的流式行自然排在它**后面**，读起来是"先重试、后回答"。
+3. **结束即撤**：`auto_retry_end` / `compaction_end` 撤对应行；`agent_settled` 兜底撤 retry/compaction（pi 在 worker 崩/被毙时给不出 end 事件）；扩展报错不在 `agent_settled` 撤。retry/compaction 是"正在进行"的状态，扩展报错是一次事故、留作记录。
 
-字段直接从 pi 的事件带过来（`auto_retry_start` 的 `attempt` / `maxAttempts` / `delayMs` /
-`errorMessage`），界面不编文案。生命周期与取值由 `notice-row.test.tsx` 钉住，
-真浏览器里"有没有全局横幅"由门禁第 22 段量。
+倒计时以**这一行第一次渲染**为零点（宿主事件时间与本地时钟可能不同源），1 秒一跳、向上取整、最小 1 秒，走到 1 秒即停表（递归 `setTimeout`，不用 `setInterval`）。字段从 pi 事件带过来（`attempt` / `maxAttempts` / `delayMs` / `errorMessage`），界面不编文案。守卫：`src/test/notice-row.test.tsx`；`ui:startup` 断言会话内提示不以全局横幅出现。
 
-### 2.1.3 DIFF 展示（2026-09-25）
+### 2.1.3 DIFF 展示
 
-用户："DSH 可以展示 DIFF，我们能不能也搞。"
+**数据来自 pi，不是自己算的**：`edit` 工具结果的 `details` 是 `EditToolDetails = { diff, patch, firstChangedLine }`，`patch` 是标准统一 patch，已经包含实际落盘的结果（模糊匹配、行尾归一化、`replace_all`）。从调用参数（`edits[].oldText/newText`）推"预期 diff"是猜测，Piggy 不做：工具没返回就不显示 diff。
 
-**数据来自 pi，不是自己算的**：`edit` 工具的 `ToolResultMessage.details` 是
-`EditToolDetails = { diff, patch, firstChangedLine }`
-（`pi-coding-agent/dist/core/tools/edit.d.ts`）—— `patch` 是标准统一 patch，
-**实际落盘的结果**（模糊匹配、行尾归一化、`replace_all` 都已经算进去了）。
-拿调用参数（`edits[].oldText/newText`）自己推一份是**猜**，DSH 在工具还没返回时
-只能这么猜，并把那份叫 *intended* diff；Piggy 不做这件事（工具没返回就不显示 diff）。
+**`write` 没有 `details`**：pi 的 write 结果不提供旧内容，宿主也没有工作区快照。`lib/diff.ts::writePatchOfCall` 从**调用参数** `{path, content}` 合成一份"全部新增"的 patch：新建文件准确；覆写文件只少删除行（不把删除冒充成新增）。`write` 结果落地且未失败时，工具行摘要、`ChangedFiles` 卡片与 `DiffView` 都用这份合成 diff；`DiffView` 顶部明示"pi 不提供改动前的版本，下面按全部新增显示"，卡片 tooltip 标 `write 写入`。
 
-三个展示面，全部从同一份 patch 解析（`lib/diff.ts`，行型/行号/并排配对逐条抄
-DSH `FileDiff.tsx` 与 `DiffBlock.tsx`）：
+展示面（全部从同一份 patch 解析，`lib/diff.ts`，行型/行号/并排配对对齐 DSH `FileDiff.tsx` / `DiffBlock.tsx`）：
 
 | 位置 | 内容 | 代码 |
 |---|---|---|
-| 工具行摘要 | `+3 -1`（跟在参数摘要后面；真实 patch 或 `write` 合成 patch 才有，不臆造 `+0 -0`） | `ToolRow.tsx` |
-| 工具行正文（展开） | 行内 diff 块：路径行 + 逐 hunk 的增删/上下文行 + `⋯`，**超过 9 行折成头 5 尾 4** | `features/chat/DiffBlock.tsx` |
-| 回合尾「已编辑 N 个文件」卡片 | 总计与**每行**的 `+N -M`（含 `write` 合成行数；同路径累加）。**头部 → 开文件标签页；底下那一行 → 开 diff 标签页**（没有任何行数时退回文件预览） | `features/chat/ChangedFiles.tsx` |
-| 改动标签页（点卡片某一行） | 统一/并排两种版式 + 折行 + 「打开文件」；逐 hunk 画 `@@ … @@` 头与两侧行号 | `features/preview/{DiffView,FileDiff}.tsx` |
+| 工具行摘要 | `+3 -1`（真实 patch 或 `write` 合成 patch 才有；不臆造 `+0 -0`） | `ToolRow.tsx` |
+| 工具行正文（展开） | 行内 diff 块：路径行 + 逐 hunk 的增删/上下文行 + 中间 `⋯`；**超过 9 行折成头 5 尾 4**（`CHAT_DIFF_MAX_LINES = 9`），可展开/收起、可复制整份 diff | `features/chat/DiffBlock.tsx` |
+| 回合尾「已编辑 N 个文件」卡片 | r18 / 60px 头部 / 40px 图标砖，超过 4 行折叠；总计与**每行** `+N -M`；同路径累加；`write` 合成行数带标记。**头部 → 打开文件标签；行 → 打开 diff 标签**（没有任何行数时退回文件预览） | `features/chat/ChangedFiles.tsx` |
+| 改动标签页 | 统一/并排两种版式 + 折行 + 「打开文件」；逐 hunk 画 `@@ … @@` 头与两侧行号；超大 diff 截断并说明（`MAX_RENDERED_LINES`）；只有一侧有改动时不切并排 | `features/preview/{DiffView,FileDiff}.tsx` |
 
-为什么是**新标签页**而不是 DSH 的右栏 review：Piggy 没有那个面板（用户 2026-09-25
-早先的决定："我的工具是没有侧边预览这种功能的，改成打开新的Tab来预览"）。
-标签参数只放 `{tabId, toolCallId}` —— patch 动辄几 KB，放进 dockview 参数等于
-抄进布局 JSON（localStorage）；内容本来就在消息 store 的 `details` 里。
+- **改动卡片属于回合**：只对 `fold.closed` 的回合画（正在跑的那一轮不画，否则卡片会钉在当前最后一行、回答继续往下长；失败/中止回合仍按 closed 处理）；挂在该段最后一行槽位上，**不进折叠过程**，折起过程后卡片仍在。分页窗口从半途开始（没有 user 行）时，前置段同样有卡片。
+- **计算时机**：加删行数在索引工具结果时算一次（`indexToolResult` → `changed`），不在渲染时解析；派生值同时依赖 `commitSeq` 与 `ids`（`hydratePage`/`prependPage` 不涨 `commitSeq`，只订阅它会永久记住空表）。`changedStatsOf` 对没有 patch 的成功 `write` 合成行数；同一路径先 write 后 edit 时按路径累加，打开 diff 优先真实 patch。
+- **标签参数**只放 `{tabId, toolCallId, title}`，patch 不抄进布局 JSON；内容从 `messagesStore` 的 `toolResults` 索引取；应用重启后找不到内容时显示一句实话而不是空白页。
+- **diff 标签头部**：38px 一行（复用 `FilePreview` 的 `pg-preview-*` 几何），显示路径与 `+N -M` 总计，右侧「统一/并排」「折行」「打开文件」三颗 28px 工具钮；`DiffBlock` 顶部是路径行 + 复制整份 patch（折叠掉的行也包含在复制文本里）；`FileDiff` 按 `MAX_RENDERED_LINES` 截断并明说截了多少。
+- **有意差异**：用新标签页而不是 DSH 的右栏 review（Piggy 没有右栏 review 面板）；diff 视图**不做语法高亮**（DSH 用 shiki 给两侧上色；Piggy 的 shiki 管线在整块文本的 `CodeBlock` 上）。
+- 守卫：`diff-view.test.tsx`、`changed-files-timing.test.tsx`、`tool-row.test.tsx`；`ui:issues` 断言 `write` 的合成 diff 与多行命令展示。
 
-加删行数**在索引结果时算一次**（`indexToolResult` → `changed`），不在渲染时解析：
-派生值按 `commitSeq` **和 `ids`** 两条依赖重算 —— 只订阅 `commitSeq` 是不够的，
-`hydratePage` 不涨它，于是打开会话时算出的空表会被一路记住（实测：卡片上的
-`+N -M` 永远是空的）。`changedStatsOf` 对没有 patch 的成功 `write` 再合成一次；
-卡片 tooltip 标 `write 写入`，`DiffView` 也带同一条说明。
+### 2.1.8 提问卡与计划模式
 
-**`write` 的合成 diff**（2026-12-11 用户："总结卡片有一部分的 diff 没有显示"）：
-pi 的 `write` 结果 `details` 是 `undefined`，宿主也没有工作区快照，拿不到旧内容。
-旧实现因此一个数字都不显示 —— 页面上新建文件（`write`）整行空白。现在 `lib/diff.ts` 的
-`writePatchOfCall` 从**调用参数** `{path, content}` 合成一份"全部新增"的 patch：
-新建文件这是准确的；覆写文件只少了删除行（不会把删除冒充成新增）。
-卡片行与 `DiffView` 都用它，`DiffView` 顶部明确写"pi 不提供改动前的版本，下面按全部新增显示"。
-同一路径在一轮里被 `write` 后又 `edit` 时，`Transcript` 按路径**累加**加删行数（旧实现
-只取第一次出现的调用 id，后面那次真实 patch 永远进不了卡片），打开 diff 时优先真实 patch。
-保留的差异：**diff 视图不做语法高亮**（DSH 的 `FileDiff` 用 shiki 给两侧上色，Piggy 的
-shiki 管线挂在整块文本的 `CodeBlock` 上）。
-
-### 2.1.8 提问卡与计划模式（2026-09-25）
-
-对标 DSH 的 `ask_user_question`（`packages/interaction/user-questions` + 提问行）。
-Piggy 这边分两半：**能力在插件里、呈现与通道在宿主里**。
-
-**通道（没有扩展协议）**：pi 在 RPC 模式下只把 `select/confirm/input/notify/...` 发给宿主
-（`custom()` 直接返回 undefined），所以"一张卡问多个问题"靠宿主认信封：
+能力在插件里、呈现与通道在宿主里。**通道不扩协议**：pi 在 RPC 模式下只把 `select/confirm/input/notify/...` 发给宿主（`custom()` 直接返回 undefined），所以"一张卡问多个问题"靠宿主认信封：
 
 ```
 插件 → 宿主：{ method: 'select', title: 'piggy:ask:v1:<toolCallId>', options: ['提交'] }
 宿主 → 插件：{ type:'extension_ui_response', value: '{"answers":[{id,selected,custom}]}' }
 ```
 
-工具调用 id 写在标题里是为了**不用猜**（一个回合可能有多次提问）。`lib/tabEvents.ts` 见到前缀
-就登记到 `stores/questions.ts`，**不弹**普通选择框；`features/chat/QuestionCard.tsx` 在
-**工具行的位置**上画卡片（问题、选项、多选、自由文本、提交）。别的宿主不认前缀 → 插件
-降级成逐个问题弹原生对话框（那条路只用 pi 的公开能力）。
+`lib/questionChannel.ts::parseAskTitle` 认前缀；`lib/tabEvents.ts` 见到前缀就登记到 `stores/questions.ts`，**不弹**普通选择框；`features/chat/QuestionCard.tsx` 在**工具行的位置**上画卡片（问题、选项、多选、自由文本、提交）。别的宿主不认前缀 → 插件降级成逐个问题弹原生对话框（只用 pi 公开能力）。
 
-**为什么长在工具行里**：提问的参数就是问题、工具结果就是用户的回答 —— 这一问一答本来就在
-转录里。再弹一个 modal 只会把内容从会话里撕出去（滚回去看不见"当时问了什么、答了什么"）。
-答完卡片变只读记录。
+卡片长在工具行里：提问参数就是问题、工具结果就是用户回答，这一问一答本来就在转录里；再弹 modal 会把内容从会话里撕出去。答完变只读记录。四种状态：① 未答可交互；② 答完只读（显示回答）；③ 请求没了（中断/超时/一轮落定）→ 退回只读并写明"回答无处可去"，不留点了没反应的提交按钮；④ `exit_plan_mode`（计划审批）= 同一张卡 + 方案全文（纯文本 `<pre>`，不引 Markdown 渲染器）。可选「跳过」发 cancelled 响应。
 
-**四种状态都要想清楚**：① 未答可交互；② 答完只读（显示回答）；③ 请求没了（中断/超时/
-一轮落定）→ 退回只读并写明"回答无处可去"，**不留一个点了没反应的提交按钮**；
-④ `exit_plan_mode`（计划审批）= 同一张卡 + 方案全文（纯文本 `<pre>`，不引 markdown 渲染器）。
+**计划模式**（`/plan`）由 pi-ask 插件提供：只读（`tool_call` 事件拦下 `edit`/`write`）、每条用户输入前注入计划说明（`input` 事件的 `transform`）、激活 `exit_plan_mode`；模型提交方案 → 同一张卡问"批准 / 继续规划" → 批准则关模式并把方案交回执行。`/plan` 是 pi 的斜杠命令，自动出现在 Composer 补全里。守卫：`question-card.test.tsx`、`plugin-contract.test.ts`。
 
-**计划模式**（`/plan`）由插件提供：只读（`tool_call` 事件拦下 `edit`/`write`）、
-每条用户输入前注入计划说明（`input` 事件的 `transform`）、激活 `exit_plan_mode`；
-模型提交方案 → 同一张卡问"批准 / 继续规划" → 批准则关模式并把方案交回执行。
-Piggy 侧不需要任何新协议：`/plan` 就是 pi 的斜杠命令，自动出现在 Composer 的补全里。
+### 2.1.7 跨重启记住阅读位置
 
-### 2.1.7 跨重启记住阅读位置（2026-09-25）
+`lib/readingPosition.ts` 存 `{ following, offset, delta }`：`following` 为真 = 当时贴着底 → 重开继续贴底；否则记**锚点行在会话文件里的字节偏移**（`MessageView.offset`）+ `delta`（视口顶端在这行内部往下多少像素）。键是**会话文件路径**：行 id 每次载入现生成、重启后全变；会话文件路径与行字节偏移稳定，哪怕中间 pi 又追加了几轮，"读到哪一行"仍对得上。
 
-用户要求："跨重启记住阅读位置"。开着会话时"读到哪"由 `TranscriptReading` 拿在内存里
-（面板被摘出 DOM 再挂回来还回去）；**进程一关就没了** —— 重开 Piggy 点开同一个会话，
-一律贴到底。
+- **什么时候存**：采样落地（`flushSample`）与主动贴底（`followTail`）；`followTail` **只在 `initialized` 之后才写**（打开会话头几帧的 `ResizeObserver` 会先走到这里，写 `null` 会当场抹掉"上次读到中间"）。实时追加的行没有偏移时这一格不记，下次采样再试。
+- **存在哪**：`localStorage('piggy:reading-position')`，一个键装全部会话，按 `at` 保留最近 `MAX_ENTRIES = 200` 个；不写 `~/.piggy/config.json`（高频小状态不应塞进共享配置）。形状校验从严，读不出/坏 JSON 一律当作第一次打开。
+- **还到哪**：`reconcile()` 打开会话那一次——`restoreSavedPosition()` 先把偏移翻回当前窗口的行键（翻不到就贴底），失败才 `followTail()`；`acceptNavigation` 后跟随意图由落点决定。
+- 守卫：`reading-position.test.tsx`、`transcript-page.test.tsx`；`ui:startup` 的分页/重载段。
 
-**存什么**（`lib/readingPosition.ts`）：
+### 2.1.6 回合级过程折叠 + 「工作步骤展示」四档
 
-```
-{ following: boolean, offset: number | null, delta: number }
-```
-
-- `following` 为真 = 当时就贴着底 → 重开继续贴底（不必记行）；
-- 否则记**锚点行在会话文件里的字节偏移**（`MessageView.offset`）+ `delta`（视口顶端落在
-  这一行内部往下多少像素）。
-
-**键为什么是"会话文件 + 字节偏移"**：行 id 是每次载入现生成的（`role-时间戳-序号`），
-重启后全变；会话文件路径天然稳定，行在文件里的偏移同样稳定 —— 于是隔一次重启
-（哪怕中间 pi 又追加了几轮）"读到哪一行"仍然对得上。`Transcript` 负责把偏移翻回
-当前窗口里的行键（`positions.resolve`），翻不到就**老实贴底**（换过页、会话被截断）。
-
-**什么时候存**：采样落地（`flushSample`）与主动贴底（`followTail`）。⚠️ `followTail`
-**只在 `initialized` 之后才写**：打开会话的头几帧里 `ResizeObserver`（行被测量）会先走到
-那里，此时写 `null` 会把"上次读到中间"当场抹掉 —— 实测现象正是"重载之后永远贴底"。
-
-**存在哪**：`localStorage`（一个键装全部会话，按 `at` 保留最近 200 个），不写
-`~/.piggy/config.json` —— 位置是高频小状态，塞进共享配置文件会带来无谓的读改写与多实例
-写冲突。代价是清缓存会丢，可接受；读不出来（形状坏 / 没存过）一律当作第一次打开。
-
-**还到哪**：`reconcile()` 打开会话那一次 —— `restoreSavedPosition()` 先试还位置，
-失败才 `followTail()`（贴底）。
-
-### 2.1.6 回合级过程折叠 + 「工作步骤展示」四档（2026-09-25）
-
-用户要的："回合级'过程折叠'"，对标 DSH 的 `TurnProcessNodeView`（docs/12 §3）。
-
-**折叠什么**：一轮 = 一条 user 行 + 到**下一条 user 行之前**的所有行。段内分三类：
+**折叠边界**：一轮 = 一条 user 行 + 到**下一条 user 行之前**的所有行。段内分三类：
 
 | 类别 | 判据 | 处理 |
 |---|---|---|
@@ -736,25 +431,15 @@ Piggy 侧不需要任何新协议：`/plan` 就是 pi 的斜杠命令，自动�
 | **过程** | 思考行 / 工具行 / 中间助手消息（带工具调用、或不是最后一条回答的助手行） | 折进那一行 |
 | **最终回答** | 段内**最后一条**有可见正文、且不带工具调用的助手行 | 行不折；行内思考算过程 |
 
-最后一条助手消息经常是 `[思考, 正文]` 一条消息：正文必须留着，思考却属于过程。DSH 的口径是
-`inlineReasoning` —— 折叠时**只藏最终回答里的思考块**，正文照常显示
-（`AssistantNodeView` 的 `reasoningHidden`）。Piggy 同样：`FoldRowInput.hasThinking` 让
-"只有一问一答、但回答带思考"的一轮也可折；`Transcript` 只在折叠态给回答行传
-`hideReasoning`，展开回合后思考行回来（`2026-12-11` 用户截图："末尾有一个思考没有收进去"）。
+最终回答经常是 `[思考, 正文]` 一条消息：正文必须留着，思考属于过程。DSH 口径是 `inlineReasoning`——折叠时**只藏最终回答里的思考块**（`AssistantNodeView` 的 `reasoningHidden`）。Piggy 同样：`FoldRowInput.hasThinking` 让"只有一问一答、但回答带思考"的一轮也可折；`Transcript` 只在折叠态给回答行传 `hideReasoning`，展开回合后思考行回来。
 
-折叠行（`features/chat/TurnFoldRow.tsx`）：**33px**、标题 13px/500
-（`已完成工作` / `已停止` / `处理失败`）、右侧耗时等宽数字 —— 数值照抄 DSH。
-它同时是"这一轮到此结束"的分隔线（那根横线用 `flex:1` 的元素画在标题右侧，
-**不画 border-bottom**：两者叠在一起就是标题底下多一条重复的分割线）。
+折叠行（`features/chat/TurnFoldRow.tsx`）：**33px**、标题 13px/500（`已完成工作` / `已停止` / `处理失败`）、右侧耗时等宽数字（`12s` / `1m 05s` / `1h 02m`）；同时是"这一轮到此结束"的分隔线——横线用 `flex:1` 的元素画在标题右侧，**不画 border-bottom**（否则标题底下多一条重复线）。中止/失败的回合标题仍画，但不给折叠。
 
-**五种不折的情况**：① 正在跑的那一轮（用户正看着它长）；② **挂着还没回答的提问卡**的
-那一轮（pi 阻塞在工具里、没有流式行，按 ① 判会误当成已结束，于是把用户要回答的卡一起折起来
-—— 截图实测抓到，见 `FoldRowInput.pendingQuestion`）；③ 中止/失败的回合
-（DSH：*Stopped or failed → whole-Turn collapse is unavailable* —— 过程就是排查现场）；
-④ 段内没有过程（一问一答、且回答里没有思考：标题仍画，只是没有折叠动作，DSH 同款）；
-⑤ 分页窗口从半途开始的那一段（不知道从哪儿开始，不折）。
+用时 = 段内最后一行时间戳 − user 行时间戳；缺任一端（或时间倒挂）就是 `null`，不编数字；`compact` 档不显示耗时。
 
-**四档（`PerfConfig.transcript_detail`，DSH 的 `ui-chat.transcriptView`）**：
+**五种不折的情况**：① 正在跑的那一轮（用户正看着它长）；② 挂着还没回答的提问卡的那一轮（pi 阻塞在工具里、没有流式行，按 ① 判会误当成已结束；`FoldRowInput.pendingQuestion`）；③ 中止/失败的回合（过程是排查现场）；④ 段内没有过程（一问一答、且回答里没有思考：标题仍画，没有折叠动作）；⑤ 分页窗口从半途开始的那一段（不知道从哪儿开始）。
+
+**四档**（`PerfConfig.transcript_detail`，对应 DSH `ui-chat.transcriptView`）：
 
 | 档 | 历史回合 | 折叠行 | 思考摘要 |
 |---|---|---|---|
@@ -763,298 +448,127 @@ Piggy 侧不需要任何新协议：`/plan` 就是 pi 的斜杠命令，自动�
 | `detailed` 详细 | **不折**（摊开） | 状态 + 耗时，可手动折 | 首行 |
 | `verbose` 完全展开 | 不折 | **不出现** | 首行 |
 
-⚠️ **有意映射差异**：DSH 的四档里很大一部分差异落在"回合内部的二级分组"上，而 Piggy 没有
-那一层 —— 照字面搬会让 `detailed` 与 `standard` 完全一样（四档变三档）。所以这里按
-"可见度单调递增"重排，两端（最省版面 ↔ 全可见）与 DSH 一致，中间两档各有着落。
-理由是同一件事：档位只改**默认开合**与**折叠行长什么样**，不改成员、也不清用户手动开过的那些。
+**有意映射差异**：DSH 四档的很大一部分差异落在"回合内部的二级分组"上，Piggy 没有那一层——照字面搬会让 `detailed` 与 `standard` 完全一样。因此按"可见度单调递增"重排：两端（最省版面 ↔ 全可见）与 DSH 一致，中间两档各有着落。档位只改**默认开合**与**折叠行长什么样**，不改成员、也不清用户手动开过的选择。
 
-**两处实现纪律**：
+**实现纪律**：
 
-1. **不动行数组**：折起来的行仍然占一个下标，只是不渲染（虚拟化器量到 0 高）。
-   刻度梯的 `rowIndex`、虚拟化器的测量、阅读锚点全都按下标对齐 —— 换一份数组等于
-   让这三套机制同时改口径（04 §2.1.0 那条"行源只有一处"的纪律）。
-2. **折叠记忆的键是会话文件偏移**（`stores/turnFold.ts`），不是行 id：行 id 每次载入现生成，
-   偏移来自文件、重开同一会话也不变。而且这个 store 的写入**必须换引用** ——
-   zustand 见到"新状态 === 旧状态"就不通知订阅者，就地改会让点击"没反应"（实测踩过）。
-3. **展开折叠时同步推开后续行**：折叠行在虚拟化器里缓存的是 **0 高**；展开的那一次 commit，
-   一组行会从 0 变成几十像素，而 React 仍按旧尺寸给它们同一个 `top`。`Transcript` 在
-   `useLayoutEffect`（`[plans, tailChanged]`）里量一遍已挂载行、`resizeItem` 写回虚拟化器，
-   并按测量值自己累加 `top` 直接写 DOM —— **不能**用 `getVirtualItems().start`，那还是旧尺寸
-   算出来的。不做这一步，6 个过程行在 commit 后同一帧全叠在 `210px`（Playwright 实测
-   66px 重叠，`ui:issues` 第 2 段用 MutationObserver 锁住）。
+1. **不动行数组**：折起来的行仍占一个下标，只是不渲染（虚拟化器量到 0 高）。刻度梯的 `rowIndex`、虚拟化器测量、阅读锚点全按下标对齐。
+2. **折叠记忆的键是会话文件偏移**（`stores/turnFold.ts`），不是行 id；`open` 写入必须换引用（zustand 同引用不通知，点击会"没反应"）；档位变化不重置手动选择；关闭 tab 时 `forget`。
+3. **展开折叠时同步推开后续行**：折叠行在虚拟化器缓存的是 **0 高**；展开的那次 commit 一组行从 0 变成几十像素，而 React 仍按旧尺寸给同一个 `top`。`Transcript` 在 `useLayoutEffect`（依赖 `[plans, tailChanged, virtualizer]`）里量已挂载 `.pg-vrow[data-index]` 的真实高度、`resizeItem` 写回虚拟化器，并按测量值自己累加 `top` 直接写 DOM——不能用 `getVirtualItems().start`（还是旧尺寸算的）。`ui:issues` 用 MutationObserver 锁住"展开同帧不重叠"。虚拟行用绝对定位 `top` 而不是 `transform: translateY`（带 transform 的祖先会让子元素 `position: sticky` 不跟滚动，也干扰浏览器滚动锚定）。
+4. **最终回答的思考**只在折叠态隐藏；展开后必须回来（`ui:issues` 的末尾思考段）。
+
+守卫：`turn-fold.test.tsx`、`ui:issues`、`ui:startup` 四档设置路径。
 
 ### 2.1.5 一轮什么时候算结束（崩 / 休眠 / 没有 `message_end`）
 
-转录里"这一轮还在跑"只有一个判据：`useMessages.tabs[id].streaming`（实时行、状态行的
-"运行中"、`Esc`/停止按钮的可用态都从它派生）。而它此前**只由 `message_end` 落地** ——
-worker 崩溃、空闲回收休眠、pi 自己收尾却没发最终消息，这三种情况下那个事件永远不会来：
-界面假装还在跑（docs/15 §4 记了很久的那条缺口）。
-
-现在补上**唯一的落地入口** `stores/messages.ts::interruptTurn(tabId, reason)`：
+转录里"这一轮还在跑"只有一个判据：`useMessages.tabs[id].streaming`（实时行、状态行、`Esc`/停止按钮的可用态都从它派生；由 `agent_start` 置真、`agent_settled` / `interruptTurn` 置假）。worker 崩溃、空闲回收休眠、pi 收尾却没发最终消息时，`message_end` 永远不会来；界面的唯一落地入口是 `stores/messages.ts::interruptTurn(tabId, reason, opts)`：
 
 ```
-实时块（live 槽位）→ 转正成一条助手消息（stopReason:'aborted' + errorMessage: 原因）
-                   → 行打 interrupted 标记 → streaming = false
+实时块（live 槽位）→ 转正成一条助手消息（stopReason: 'aborted' | 'error' + errorMessage: 原因）
+                  → 行打 interrupted 标记 → streaming = false，turnStartedAt 清空
 ```
 
-两处触发（`lib/tabEvents.ts`）：`pi:state` 报 `crashed` / `sleeping`；以及
-`agent_settled` 时**还挂着流式行**（用户中断、扩展吞了消息……）。
+**触发**（`lib/tabEvents.ts`）：`pi:state` 报 `crashed` / `sleeping`；以及 `agent_settled` 时**还挂着流式行**（用 pi 的 `aborted` 字段区分用户中止与出错；`agent_settled` 还会清掉待答提问）。三条口径：
 
-三条口径（都是当时悬着、现在定下来的）：
+1. **部分输出算一条消息**：已流出的内容不丢；失败回合复用 `lib/turnFailure.ts` 的判读，直接画「已中止 + 原因」/「本轮失败 + 可能原因」；一个字都没流出来就不留空行。
+2. **与 `piggy:resync` 去重靠标记**：`interrupted` 行不在会话文件里（pi 只在 `message_end` 落盘），所以 resync 前先 `dropInterrupted`，文件里那一轮的真身回来时不会变成两行。
+3. 待答提问在 worker 崩/休眠与 `agent_settled` 时一起清掉（请求已无处可去）。守卫：`turn-interrupt.test.tsx`、`turn-failure.test.tsx`、`composer-primary-button.test.tsx`。
 
-1. **部分输出算一条消息**。它就是用户已经在屏幕上看到的东西，丢掉才是 bug ——
-   失败回合的呈现复用 `lib/turnFailure.ts` 那套判读，于是直接画出「已中止 + 原因」，
-   不需要另造一套 UI；
-2. **与 `piggy:resync` 的去重靠标记**，不靠"长得像"：`interrupted` 行**不在会话文件里**
-   （pi 只在 `message_end` 落盘），所以 resync 前先丢掉它们，文件里那一轮的真身回来时
-   不会变成两行；
-3. **一个字都没流出来就不留空行**（一条空白助手消息只会让人以为界面坏了）。
-
-### 2.1.9 运行中指示（`RunningStatus`，2026-10-16）
+### 2.1.9 运行中指示（`RunningStatus`）
 
 ```
 ─────────────────────────────────  ← 0.5px 分隔线（最后一行有输出时才画）
  🐷  运行中，用时 12秒 ···          ← 12px / deep-diving 蓝 / 文字扫光 / 等宽数字
 ```
 
-对齐 DSH `ui-chat/src/client/chat/RunningStatus.tsx`（`.running` 一族样式在
-`ChatView.module.css`）。**挂在哪**：转录**内容流的最末尾**、滚动容器**里面** —— 它说的是
-"这一轮的进展"，位置就该跟着这一轮的内容走（不是浮在输入框上的状态条）。
+挂在转录**内容流的最末尾**、滚动容器**里面**（不是浮在输入框上的状态条）；对齐 DSH `RunningStatus` / `.running` 样式。
 
 | 维度 | 口径 |
 |---|---|
-| 何时挂 | `streaming` 为真（`agent_start` → `agent_settled`），不只是"正在出字"；**工具在跑、模型没出字时同样在** |
-| 与滚动的关系 | 它挂在**虚拟列表之外**：出现/消失本身就是一次高度变化。转录的贴底因此不再靠"列信号"，而是由**内容层的 `ResizeObserver`**（`TranscriptViewport.attachContent`）统一上报：任何长高（这一行、分隔线、行测量、图片、markdown 重排）都算数。漏了这条，跟着底部的读者会在"用户消息落地 → 模型开吐"这段等待里被留在离底 34px（2026-10-17 用户报的"第一次思考时小错位"） |
-| 时钟起点 | `TabMessages.turnStartedAt` = `agent_start` 到达时的本机时间（`agent_settled` / `interruptTurn` 清掉）。**不能**拿最后一条用户消息的时间戳倒推 —— 流式中用户还能继续入队（`⏎`/`⌘⏎`），那条不是本轮起点 |
-| 跳动 | 每秒一次（DSH `LIVE_RUN_CLOCK_INTERVAL_MS = 1000`），**时钟只住在这一行里**（其余转录不跟着重渲染）；本仓禁 `setInterval`，用可 cleanup 的递归 `setTimeout` |
-| 格式 | `1秒` / `1分5秒` / `1小时2分5秒`（DSH `formatRunDuration`：秒必显、满分钟才出"分"、不补前导零）。与折叠行的 `12s`/`1m 05s` **故意两套**：那一行是紧凑标签，这一行是句子里的"用时" |
-| 不足 1 秒 | 按 1 秒显示（`Math.max(1000, …)`）—— 不许闪 "0 秒" |
-| 没有起点 | 只写「运行中」，**不编数字** |
-| 分隔线 | 最后一行**有输出**才画：用户气泡、空的助手行都不算（DSH 用一条关系选择器判同一件事）。刚发出去那一瞬间状态行直接贴在气泡下面 |
-| 读屏 | 隐藏的 `role="status" aria-live="polite"` 只念「运行中」；**每秒变的数字不进无障碍树**（否则读屏每秒播一遍） |
-| 图标 | **猪头线稿**（内联 SVG，16×16、1px 描边、颜色走 `currentColor`，深浅两套主题共用一份几何）。与界面别处的 🐷（侧栏品牌标 / 空编辑区 / 欢迎页）是同一个形象，这里画成线稿是为了能跟文字一起变 deep-diving 蓝。**不是** DSH 的鲸尾动图（别人的品牌符号；2026-10-16 用户："这个图能不能改成个猪头"）。也不再需要位图资产 —— 14px 上的"活"由文字扫光负责 |
+| 何时挂 | `streaming` 为真（`agent_start` → `agent_settled`），不只是"正在出字"；工具在跑、模型没出字时同样在。与 `TurnFoldRow` 互斥：落定后才有折叠标题 |
+| 与滚动的关系 | 它在虚拟列表之外：出现/消失本身就是一次高度变化。贴底由**内容层 `ResizeObserver`**（`TranscriptViewport.attachContent`）统一上报——任何长高（这一行、分隔线、行测量、图片、markdown 重排）都算数；漏了这条，跟底读者会在"用户消息落地 → 模型开吐"之间被留在离底 34px |
+| 时钟起点 | `TabMessages.turnStartedAt` = `agent_start` 到达时的本机时间（`agent_settled` / `interruptTurn` 清掉）；不能用最后一条用户消息的时间戳倒推（流式中用户还能入队） |
+| 跳动 | 每秒一次（DSH `LIVE_RUN_CLOCK_INTERVAL_MS = 1000`），**时钟只住这一行**；本仓禁 `setInterval`，用可 cleanup 的递归 `setTimeout` |
+| 格式 | `1秒` / `1分5秒` / `1小时2分5秒`（秒必显、满分钟才出"分"、不补前导零）；与折叠行的 `12s`/`1m 05s` 故意两套 |
+| 不足 1 秒 | 按 1 秒显示（`Math.max(1000, …)`），不闪 "0 秒" |
+| 没有起点 | 只写「运行中」，不编数字 |
+| 分隔线 | 最后一行**有输出**才画：用户气泡、空助手行都不算；刚发出去那一瞬间状态行直接贴在气泡下面 |
+| 读屏 | 隐藏的 `role="status" aria-live="polite"` 只念「运行中」；每秒变的数字不进无障碍树 |
+| 图标 | **猪头线稿**（内联 SVG，16×16、1px 描边、`currentColor`，深浅主题共用）；不用位图/动图，14px 上的"活"由文字扫光负责 |
 
-⚠️ **文案用「运行中」，不是 DSH 的「深度求索中」**（2026-10-16 用户："不要写'深度求索中'，
-写'运行中'"）。那句是 DeepSeek 的品牌说法，在这一行里它只表达"这一轮还在跑"，直说更准；
-用时算法仍照 DSH。
+**文案用「运行中」**，不是 DSH 的「深度求索中」——那句是 DeepSeek 的品牌说法，这一行只表达"这一轮还在跑"；用时算法仍照 DSH。守卫：`running-status.test.tsx`、`ui:startup` 流式段。
 
-**与「已完成工作 · 用时」的关系**：同一件事的两个阶段 —— 跑的时候是这一行（漂着、每秒跳），
-落定之后由 `TurnFoldRow` 接管（`已完成工作 · 12s`，静态、只有在有过程且可折时才画）。
-两者**不会同时出现**：`streaming` 为假才会有折叠标题，为真才会有运行指示。
+样式值：12px/22px（不是 12px 常规的 18px 行高）、`margin-top: 12px`、颜色 `--pg-deep-diving`、图标 footprint 14×14、分隔线 0.5px + `margin: 8px 0 10px`；等宽数字 `font-variant-numeric: tabular-nums`，扫光取 `--pg-deep-diving-shimmer`。
 
-### 2.1.1 转录的分页与滚动（2026-09-23 用户反馈）### 2.1.1 转录的分页与滚动（2026-09-23 用户反馈）
+### 2.1.1 转录的分页与滚动
 
-三条反馈对应三处改动（实现细节见 03 §2.19 / §3.0d）：
+**分页**：打开会话只读**尾部一页**（`session_page`），省的是客户端 IPC 载荷、JSON 解析、store 内存与刻度梯重建；会话文件仍是 pi 的 append-only JSONL，Piggy 只读不写，磁盘占用不变。一页 = 默认 50 行且至少覆盖 5 轮，上限 300 行 / 1 MiB（03 §2.19）。`loadTail` 成功后并行拉 `session_outline`（整段轮次轮廓，供刻度梯）与 todo 投影；没有会话文件或读失败时退回 `pi_get_messages`（`hasMore=false`，不显示「加载更早」）。首屏 `hydrated=false` 时显示「载入历史…」，`loadTail` 结束即撤；分页读失败在控制台留证据并回落，界面不留白。
 
-1. **"长上下文的时候，打开会话，都是在开头，有没有办法在结尾"** →
-   默认**跟随尾部**（DSH `ScrollFollow` 的初始 `followingTail`，容差 25px）：
-   第一页灌进来贴底，之后新内容继续贴底，直到**读者自己往上滚**才交还控制权。
-   程序化滚动不许把跟随关掉（`nextFollowing(prev, metrics, movedByReader)`）。
-   实测踩到的坑：贴底不能只做一次——虚拟化器**量出行高**会把底部顶走，
-   所以还要盯内容层（`ResizeObserver`）。⚠️ 当时盯的是 `el.firstElementChild`，
-   而分页后第一个子元素是「加载更早」那颗按钮（高度永远不变），于是"行高量完再贴一次底"
-   永不触发 —— 浏览器门禁量到 **198px 的缝**，改用 `innerRef` 指向内容层才归零。
-2. **"如果在结尾并且部份加载，支持向上滚动点加载更多，能否节省计算/存储"** →
-   **省客户端计算，不省存储**：会话文件是 pi 的 append-only JSONL，Piggy 只读不写，
-   磁盘占用一字节不变；省下的是打开时的 IPC 载荷（11.7 MB 的会话只传 269 KB）、
-   JSON 解析、store 内存与刻度梯重建。打开一页 = `session_page` 尾页（真机 50 行 5.1ms），
-   往上的历史由「加载更早」（DSH `chat.loadOlder`）按需再读，加载中显示「载入历史…」。
-   翻页**不许跳**：先量旧 `scrollTop`/`scrollHeight`，DOM 更新后按高度差补回去
-   （`scrollTopAfterPrepend`，纯函数有单测）。
-3. **换窗之后要能继续往下读**（用户 2026-09-23 第四轮："点了很高的位置再往下滚，
-   滚到某个位置就卡住了，只能点按钮到最低位"）。两个出口，都不是"自动无限续页"：
-   · **滚轮到底自动续一页**：判定挂在 `wheel` 上而不是 `scroll` 上。挂在 scroll 上会
-     自我级联（续页 → 内容变 → 再触发 → 再续页），实测一跳就把 200/200 行全读进来 ——
-     正好是用户担心的"其实已经加载了整个文本"；隐藏面板 `clientHeight=0` 时距离恒为 0，同样级联。
-     滚轮是"我要往下看"最干净的信号：一次手势最多续一页，程序化滚动不会触发；
-   · **右下角「继续往下」按钮**：拖滚动条/键盘翻页的用户走它；`hasNewer` 为真时与
-     「回到最新」并排（一个逐页读完、一个直达尾部）。点它必须**把新内容带进视野**
-     （先量下当前行数 → `loadNewer` → 把"新进来的第一行"滚到视口顶部）：
-     只在下方追加而不滚，用户的观感是**"点了没反应"**（真机反馈）。
-     滚轮触发的自动续页**不滚**（用户自己在滚，替他滚会打架）。两颗**带文字**的按钮必须各有自己的
-     盒子（`width: auto` + `30px` 高 + `nowrap`）：第一版只给「回到最新」加了宽度，
-     「继续往下」就变成"34px 圆钮里塞四个字"，文字溢出圆外 —— 用户的观感是
-     **"这个按钮没有显示"**（真机反馈）。门禁按几何断言：盒宽必须 ≥ 文字所需宽度
-     （中文 12px × 字数），高度落在 24~40。
-   续到尾部后 `hasNewer` 转 false，实时消息恢复追加（换窗期间不追加，见 03 §3.2）。
-4. **手动往上滚 = 读者说了算**（用户 2026-09-23 第六轮："一直向下滚动，我希望手动向上翻滚时，
-   不会被自动跳到最底下"）。跟随意图的判据是"这段距离是谁造成的"（`nextFollowingFromSample`），
-   其中一条是"内容比上次采样更高 → 是内容把底推走的，继续跟随"——它救的是 `loadTail` 换页时
-   浏览器**滚动锚定**造成的假位置。可流式时内容每 16ms 长高一次，读者滚轮那次采样也命中它，
-   于是跟随原地保持、下一帧贴底把人拽回去；实时块引擎自己那条 rAF 贴底（离底 <120px 就贴）
-   又在同一侧加了一脚。修复前真浏览器实测：`wheel(0,-25)`×4 之后 `gap` **恒为 0**。
-   三处一起改：
-   · **归因照 DSH**：位置相对"上一次被认可的位置"变了才算读者滚的；意图只在采样
-     （`scrollend` 或 500ms）时按"离底 ≤ 25px"重判。**采样窗口内谁都不许贴底**
-     （`reconcile` 见到 pending 直接返回），所以内容长高不会把读者拽回去；
-     早期这里写过一条 DSH 没有的"上滚手势立刻交还 + 400ms 兑现窗口"，2026-09-24 已删；
-   · **只有一条贴底路径**：跟随意图由 `TranscriptReading` 独占（`ScrollFollow`），
-     `following` 为假时 `toBottom` 根本不会被调用 —— 不存在"第二只手"自己滚；
-   · **没有手势才用老规则**：换页锚定、内容长高那两类照旧（那条规则不能删）。
-   门禁第 20 段用**真滚轮**量：第一次 `wheel(0,-25)` 就出现「回到底部」，
-   之后 1.1s 内容长 288px 而位置**一动不动**（`movedDuringHold 0`），
-   滚回底部跟随自己回来（`gap 0`）。刻画见 `features/chat/scrollFollow.ts` 与 15 规矩 110。
-5. **刻度梯覆盖整段会话**（用户 2026-09-23 第二轮反馈"预览滚动条好像不是全部的预览"）：
-   梯子画**全部已知轮次**（会话文件的轮次轮廓 `session_outline`），轮次号是**全会话的绝对编号**，
-   不随分页窗口漂。预览框对未载入的轮次也照常显示（轮廓里带了提示语与回答摘要）。
-   未载入的刻度**不用虚线**（第三轮反馈"大部分都是虚线，不是实线"）：用户那场会话 30 轮 /
-   1028 步，一页只覆盖一两轮，整条梯子大半是虚线，看起来像"坏了/缺一半"。
-   现在形状与普通刻度同族，只靠**更短更暗**（`scaleX(0.45)` + `border-l3`，普通是 `0.6` +
-   `border-l4`）加悬停提示表达"还没载入"——一眼仍是整段会话的地图。
-   配套地，页的粒度也改成"50 行 **且** 5 轮"（03 §2.19），打开就能看到最近几轮。
-   点未载入的刻度 → **换窗**过去（只读那一页），随后出现「回到最新」回到会话尾部。
-   两条实测纪律：
-   · 梯子内部的自动跟随 **= DSH 的 `scrollToIndex(activeIndex, 'if-needed')`**：
-     只在当前刻度跑出渐隐带时把它居中（平滑）。⚠️ 2026-09-23 曾因"疯狂跳动"把它改成
-     "最小幅度修正"，2026-09-24 按用户要求（"有意偏离 DSH 的行为，都对标 DSH"）改回 DSH；
-     实测那次跳动是**每格都居中**造成的（592 → 311 → 521），而 DSH 的 `if-needed` 在
-     42 格可视带里每十几轮才动一次；
-   · "到底了"取的是**已载入窗口**的最后一条**已载入**刻度，不是整个列表的最后一条：
-     换窗到中间时下面还有未载入的更新轮次，取错了高亮会丢到没载入的地方。
-5. **流式时不许闪**（用户第二轮反馈"还是疯狂闪动"，真凶在这里）：贴底跟随时内容每帧都在长高，
-   而"这一帧离底多远"是拿**旧 scrollTop** 与**新 scrollHeight** 比的 —— 只看几何会把
-   "我们自己贴的底"读成"读者滚上去了"。两个后果都实测到了：
-   ① 跟随意图当场丢掉、视图停在半空（实测当前刻度 60 → 58 且不再跟随）；
-   ② "当前是哪一轮"逐帧在"最新那轮"与"阅读线那轮"之间翻（实测 58 ↔ 61），
-      梯子上的亮条就以帧率来回闪。
-   修法：跟随意图改成问**"这段距离是谁造成的"**（`nextFollowingFromSample`）——
-   内容比"贴底那一刻"更高 → 是内容把底推走的，继续跟随；位置没往上走 → 不是离开底部；
-   只有"位置变小且内容没长"才算读者滚了。只看"位置是否等于我们钉的值"还不够：
-   内容整段换掉时浏览器会做**滚动锚定**，位置会被挪到我们没设过的值（门禁实测：
-   刚 `loadTail` 换完页就流式，视图停在离底 163px、当前刻度倒退一次）。
-   而"当前轮次"用**跟随意图**而不是瞬时几何。
-   守卫：jsdom 两条（钳制 scrollTop 才能造出那一幕——第一版假几何不钳制，红检时
-   在错实现下照样绿）+ 浏览器门禁按帧采样断言（当前刻度倒退 0 次、跟随丢 0 次、
-   梯子自己滚 ≤1 次、离底 ≤25px、实时文本长度单调不减）。
-6. **转录区里不再有 ResizeObserver**（用户第五轮还在偶发那条循环报错）。
-   内容长高的信号已经由虚拟化器自己的测量值给了（`getTotalSize()` 变化 → React 必然重渲染
-   → 布局阶段里贴底），再叠一个 60Hz 的观察者纯属重复，而且正是
-   "回调 → 布局变 → 回调"的级联燃料。
-   现在贴底改由**布局阶段**驱动：`useLayoutEffect` 盯 `virtualizer.getTotalSize()`
-   （行被测量、消息到达、实时块长高都会让它变），并且 `pinToBottom` 自己幂等
-   （已贴底差 ≤1px 就只刷新记录、不写 `scrollTop`）。
-7. **全应用只剩一个 ResizeObserver，且它不许"量自己"**（用户第三轮截图：多次截图里梯子位置
-   都不一样，但他没滚；控制台连着三条 `ResizeObserver loop completed with undelivered notifications`，
-   第五轮又贴了三条同款）。根因是"观察者的回调会改变被观察元素的大小"：
-   · **梯子量的是自己**：`railRef.current.parentElement` 就是 `.pg-rail`，而它的高度正是
-     由量出来的 `bandH` 算的 —— bandH 420 → 高 356 → bandH 356 → 高 292 → … → 0 → 420，
-     一个极限环。副作用是**梯子高度与可滚范围每帧都在变**，于是"没人滚它自己在动"。
-     改成量转录带（`.pg-transcript-wrap`，`position: relative` 的容器），
-     并在回调里只在与当前值不同时 setState；
-   · **贴底不幂等**：贴底会改变滚动位置 → 虚拟化器渲染新行 → 行高被测量 → 内容高度又变 →
-     观察者再触发 → 再贴底。改成"已经贴着底（差 ≤1px）就什么都不做"+ 每帧最多一次（rAF 合并），
-     循环自然终止；
-   · **每个代码块各建 1~2 个观察者**（一次会话几百个）：收进 `lib/resizeWatch.ts` 的
-     **单一共享实例**（`watchSize`，见 03 §3.0e）。观察者数量本身就是级联机会的数量。
-   剩下这条警告在真机（WKWebView）上仍可能偶发，而门禁（Chromium）里复现不出来：
-   按规范逻辑实现会发出远多于 Chrome 的循环错误通知（csswg-drafts #6610，03 §2.18b），
-   它只说明**这一帧**没收敛完，不等于死循环。判据是**有没有可见副作用**：
-   有抖动/跳动/位置乱走 → 按本节的纪律改；只是控制台多一行 → 由
-   `lib/resizeProbe.ts` 点名来源 + 错误日志折叠成一条留档（03 §2.18b）。
-   守卫：三条 jsdom 用例（断言被 observe 的是转录带而不是 `.pg-rail`；用可计数的 `scrollTop`
-   setter 断言"已贴底时再收到通知一次都不写"；断言"三张代码卡片只创建一个观察者、卸载后
-   一个元素都不留"），外加门禁里对 `ResizeObserver loop` 这条错误单独点名。
-8. **展开态活过虚拟化的卸载 + 切回标签不再"停在这一页的高位"**（用户 2026-09-23 报：
-   "像思考、工具这样的，如果思考很长，先向上滚动，然后滚到最低，就无法看到过程"；
-   "从一个正在运行的会话切换到另外一个会话，不是在最低位，而是在当前页的高位，
-   而且有时候滚动位置怪怪的"）。三条根因、三处改动，都是真浏览器量出来的：
-   · **行会被卸载**：滚出窗口的行不在 DOM 里（门禁实测：展开 1456px 的长思考行滚到顶后
-     `[data-thinking-row]` 数为 0），行里的 `useState` 跟着丢 → 展开态记忆挪到行外
-     （`lib/rowMemory`，见 03 §3.0d2）。覆盖思考行 / 工具行 / 清单行 / 工具正文那块
-     `CodeBlock`（折叠、显示更多、放开高度）；`CodeBlock` 的"长输出默认折叠"不再覆盖
-     用户已经做过的选择（`hasCollapsed`）。
-   · **面板不在前台时几何全是 0**：dockview 把非活动面板的内容**摘出 DOM**（组件不卸载），
-     三个读数一起归零。于是 ① 打开会话那次 rAF 贴底、"总高变化"那条布局 effect 都可能
-     落在**没有布局**的时刻变成空操作（切回来时什么都不再触发，视图停在这一页的高位）；
-     ② `gap = 0 - 0 - 0 = 0` 会被读成"已经贴着底"，把 `pinnedTop/pinnedHeight` 记成一对 0，
-     那是一对**假基线**，回来时第一次采样就把跟随意图判死（`nextFollowingFromSample`
-     的"没有可靠基线"分支，方向恰好是"读者往上滚了"）→ `pinToBottom` 与 `recomputeActive`
-     都在 `clientHeight <= 0` 时直接返回（不写位置、不改意图、也不采样）。
-   · **浏览器不还位置**：被摘出文档的元素再挂回来时 `scrollTop` 归 0（实测 300 → 0；
-     `display:none` 才保留）。所以读者接管过的位置必须自己记回来 —— 记的是**行锚点**
-     （`readerAnchorOf`/`readerTopFrom`，DSH `ChatScrollPosition` 同构），不是裸像素。
-   收尾时机：滚动容器**重新有布局**时（信号取自虚拟化器自己的 `scrollRect`，
-   实测摘出时 0、回来时 622），按意图二选一 —— 还在跟随就贴底，读者接管过就还原他的位置；
-   之后补一帧（行高是估计值→实测值，只做一次会残留几十像素：门禁实测贴底差 20px）。
-   **不新增观察者**：读的是虚拟化器内部那个已有的测量值（第 6 条那条纪律）。
-   守卫：jsdom 2 条（隐藏期间不许写位置/不许丢跟随、回来贴底；读者接管过则分毫不差地还回去）
-   + 纯函数 4 条（锚点口径与钳制）+ 组件 7 条（展开态跨卸载、行与行/标签与标签不串、
-   关标签要忘、`CodeBlock` 选择优先）+ 门禁第 17 段（真几何、真卸载、真后台流式、
-   真重载恢复）。红检：去掉那条"重新有布局就收尾"→ 2 红；去掉两条零几何守卫 → 1 红；
-   去掉锚点还原 → 1 红；思考行退回组件内 state → 1 红；`CodeBlock` 不再看用户选择 → 1 红。
+分页返回的行带 `{role, message, offset}`（文件字节偏移），页元信息是 `{startOffset, endOffset, hasMore, hasNewer, branchy}`；偏移同时是刻度梯锚点与跨重启阅读位置的键（行 id 每次载入都会重生成）。`branchy` 标记这页走了整文件追分支的慢路径（出现 fork 或 `parentId` 链不连续时；Rust 沿 `parentId` 追叶子，03 §2.19），前端只按返回行渲染，不自行重排。
+
+1. **向上**：`hasMore` 时内容流顶端显示「加载更早」/「载入历史…」（`data-load-older`）；`loadOlder` 向上接一页并返回新增行数。翻页**不许跳**：`TranscriptViewport.preserve()` 先按行锚点还位置（找不到锚点才退回 `scrollTopAfterPrepend` 的高度差兜底）；`pauseFollowing` 交还意图。
+2. **换窗与向下**：跳到未载入轮次用 `loadWindowAt(before)`，只读目标页、丢掉旧窗口（`hasNewer=true`，`windowEnd` 记录窗口读完位置）。换窗期间实时消息不追加进窗口（`message_end` / `message_start` 在 `hasNewer` 时跳过）。窗口不在尾部时右下角并排「继续往下」（`data-load-newer`，逐页读完）与「回到最新」（`data-to-latest`，重载尾页并恢复贴底）；两颗带文字按钮 `width:auto; height:30px; nowrap`，各自有独立盒子（不塞进 34px 圆钮）；「继续往下」把新进来的第一行对齐到视口顶部，滚轮续页不替读者滚动。续到尾部 `hasNewer=false` 后实时追加恢复。
+3. **滚轮到底自动续一页**：判定挂在 `wheel` 上而不是 `scroll` 上（挂 scroll 会自我级联；隐藏面板 `clientHeight=0` 距离恒 0 同样级联）；一次手势最多续一页，距底 ≤240px 或内容还不够滚时触发；程序化滚动不触发。
+4. **默认跟随尾部**（容差 25px）：第一页灌进来贴底，之后新内容继续贴底，直到**读者自己往上滚**才交还控制权。归因看"位置相对上一次被认可的位置有没有变"（`TranscriptViewport.observation` / `movedByReader`）；意图只在采样（`scrollend` 或 500ms）时按"离底 ≤25px"重判（`ScrollFollow.sample`）。**采样窗口内谁都不许贴底**（`reconcile` / `onResize` 见到 pending 直接返回），所以内容长高不会把读者拽回去；程序化贴底不改变意图；读者滚回底部时跟随自动恢复。
+5. **只有一条贴底路径**：跟随意图由 `TranscriptReading` 独占；`following` 为假时不会有人偷偷调用 `toBottom`。`following=false` 且没有 `hasNewer` 时右下角出现 34px 圆形「回到底部」（`data-to-bottom`）；`following=true` 时隐藏。
+6. **内容层统一上报高度**：`TranscriptViewport.attachContent` 在内容层 `.pg-transcript-content` 上挂一个 `ResizeObserver`，任何长高（行测量、运行中行、分隔线、图片、markdown 重排）都报 `resize`，由阅读层按意图决定贴不贴底。**布局恢复**：dockview 把非活动面板的内容摘出 DOM（组件不卸载，`clientHeight = 0`）；`layoutHeight` 取自虚拟化器的 `scrollRect.height`，摘出时所有读写路径因 `readMetrics() === null` 变成空操作，避免写位置/采样把跟随判死。重新有布局时 `settleAfterLayout()` 按意图二选一（跟随 → 贴底；读者接管过 → 还原行锚点），并补一帧（行高从估计值变实测值可能残留几十像素）。
+7. **ResizeObserver 纪律**：尺寸订阅统一走 `lib/resizeWatch` 共享实例（`watchSize`），回调里只读布局 + setState，不写几何；**被观察元素不能由这次回调的输出决定大小**（刻度梯量转录带、不量 `.pg-rail`；`Transcript` 量内容层、不量自身）；贴底幂等。`ResizeObserver loop` 警告只说明当帧未收敛，判据是有无可见跳动；`lib/resizeProbe`（仅 DEV）点名来源。转录内容层观察者归 `TranscriptViewport`，不通过共享实例。
+8. **虚拟化**：行用 TanStack Virtual 绝对定位；每行带 `data-index` 并挂 `measureElement`（缺 `data-index` 测量会被静默丢弃，行高停在估计值导致重叠）；行高变化由虚拟化器自己量。`ids` 身份稳定，结构变化才变。折叠计划不改行数组（§2.1.6）。展开态/`CodeBlock` 用户选择存在 `lib/rowMemory`（键含 `tabId`、行键、插槽、开关名），熬过滚动卸载；关闭 tab 时 `forgetRowTab`（`EditorArea`）；休眠唤醒后行 id 会重新生成，旧键自然不再命中。虚拟化只卸载 DOM，不丢 store 与阅读锚点。
+9. **阅读锚点**：`ReaderAnchor = { key, delta, top }`——`readerAnchorOf` 取视口顶端那一行并记行顶到视口顶的偏差；`readerTopFrom` 还原时按当前行起始像素重新求位置并钳制；锚点行不在窗口时退裸 `top`（换窗/被截断）。
+10. **当前轮次与刻度梯**：`activeTurnOf` 用阅读线 `min(120, height/4)` 所在行（§2.6）；贴底时取最后一条已载入刻度。流式时跟随意图（非瞬时几何）决定当前轮，避免刻度在"最新"与"阅读线"之间逐帧翻。
+- **守卫**：`transcript-page.test.tsx`、`transcript-scroll.test.ts`、`transcript-rail.test.tsx`、`turn-rail.test.tsx`、`reading-position.test.tsx`；`ui:startup` 的打开即贴底/翻页不跳/向下续页/滚轮段（真滚轮、按帧采样、当前刻度倒退次数、跟随丢失次数、贴底差）与分页几何段。
 
 ## 3. 状态管理细则
 
 ### 3.1 结构态：messagesStore（normalized）
 
+每个 tab 一份 `TabMessages`（zustand + immer，结构共享）：
+
 ```ts
-interface MessagesState {
-  byId: Record<MessageId, AgentMessageView>;
-  ids: MessageId[];                 // 稳定顺序（虚拟化的行源）
-  turns: TurnGroupId[];             // 回合分组索引
-  byTurn: Record<TurnGroupId, MessageId[]>;
-  // 合并写：commit 批量应用，immer 生成结构共享的下一态
+interface TabMessages {
+  byId: Record<MessageId, MessageView>;
+  ids: MessageId[];                 // 稳定行源（虚拟化/折叠/阅读锚点都按下标对齐）
+  keys: Set<string>;                // role:timestamp 去重
+  streaming: boolean; turnStartedAt: number | null;
+  pendingId: string | null;         // 正在流式的那一行
+  commitSeq: number;                // 只在 pi:commit +1（帧不动它）
+  toolCalls: Record<string, { name: string; args?: Record<string, unknown> }>;
+  toolResults: Record<string, ToolResultView>;
+  hydrated: boolean;
+  // 分页（03 §2.19）
+  pageCursor: number | null;        // 已载入第一行的文件字节偏移
+  windowEnd: number | null;         // 已载入窗口的读完偏移（向下续页游标）
+  hasMore: boolean; loadingOlder: boolean;
+  hasNewer: boolean; loadingNewer: boolean;
+  outline: OutlineTurn[] | null;    // 整段轮次轮廓（刻度梯）
 }
 ```
 
-- 分页字段（03 §2.19）：`pageCursor`（已载入第一行的字节偏移）、`hasMore`、`loadingOlder`；
-  `hydratePage` 换整页（打开、换窗）、`prependPage` 接到最前面并返回**新增行数**（调用方据此修正滚动位置）；
-  `hasNewer` = 窗口下面还有更新的内容（换窗后为 true，界面给「回到最新」；此时实时消息不追加进窗口）；
-- 更新**只**来自 `pi:commit`（message_end / tool_execution_end / turn_end…）——低频、权威；
-- `AgentMessageView` = pi 权威消息 + UI 派生字段（折叠态、高亮标记等）分离存储，避免污染协议对象。
+- **写入路径**：`applyFrame` 只改 `pendingId` 那一行的 `live` 槽位（§3.2）；`applyCommit` 处理 `message_start` / `message_end` / `agent_start` / `agent_settled` / `compaction_*` / `auto_retry_*` / `extension_error` / `piggy:resync` 等结构事件；`hydratePage` / `prependPage` / `appendPage` 管分页（`prependPage` 返回新增行数，供调用方修正位置；`appendPage` / 换窗更新 `hasNewer`）；`setOutline` 存整段轮廓。
+- **行登记**：所有行（hydrate / 分页 / 实时）都经同一个 `register`/`pushMessage` 入口：过滤 `system` 行、按去重键判重、给行 id（`role-时间戳-序号`）、建 `toolCalls`/`toolResults` 索引、索引工具结果时算改动行数、识别 `compaction` 行。`toolCalls` 索引让工具结果行找回调用参数摘要；`toolResults` 让助手消息里的 `toolCall` 块就地接上结果。
+- **派生值**：`changedStatsOf`、`todoBaselines` 等从 store 现算，依赖 `commitSeq` + `ids`，不订阅每帧换引用的 `byId`/`toolResults`。`Row` 用行切片选择器只订阅自己一行（§3.2）。
+- **`hydratePage` 会重置该 tab 的行**（`byId`/`ids`/分页字段），所以打开/换窗才调用；已装过的 tab 不重跑 `loadTail`（§2.1）。
+- **动作面**：`hydrate`（整段消息，回落路径）、`hydratePage` / `prependPage` / `appendPage`、`setOutline`、`setLoadingOlder` / `setLoadingNewer`、`interruptTurn`、`extensionError`、`remove`；`applyFrame` / `applyCommit` 由 `tabEvents` 驱动，`applyCommit` 内部经 `beginPending` / `finishPending` 维护流式行的生死。
+- 操作与刷新口径：任何写操作后重新拉取列表/概览，不做前端本地合并；状态「当前生效」以 Rust/pi 返回为准。
 
-### 3.2 流式的这一行**就是**转录里的那一行（2026-09-24 重整）
+### 3.2 流式的这一行**就是**转录里的那一行
 
-`message_start`（助手）时 `messagesStore` 就建出这一行并进 `ids`，行里带一个 `live`
-槽位（`contentIndex → {kind, text}`）；帧只往槽位里累加；`message_end` 把权威内容填进
-**同一行**、清掉槽位。**行的 id 与下标都不变**，于是 React 不重挂、不重排、也不重复
-（DSH 的 `assistant-step` 同构：流式与落定是同一个 node，只有 `status` 变）。
+`message_start`（助手）时 `messagesStore` 就建出这一行并进 `ids`，行里带一个 `live` 槽位（`contentIndex → { kind, text, toolName?, toolCallId?, args? }`）；帧只往槽位里累加；`message_end` 把权威内容填进**同一行**、清掉 `live`。**行的 id 与下标都不变**，React 不重挂、不重排、不重复；`MessageView` 对 `view.live` 与权威 `message` 用同一个渲染器（流式与落定是同一个 node，只是数据源变）。
 
-这一段换掉了 `lib/live` 的 **DOM 引擎**（每块一个 DOM 节点、帧直接 `appendData`）。
-那条路有三个**结构性**错误，2026-09-24 全部实测复现（`src/test/transcript-live.test.tsx`）：
-
-| # | 现场 | 根因 |
-|---|---|---|
-| ① | 用户："工具之类的会被逐步输出，最后打印，这就非常诡异了" | 提交只往 store 加行，DOM 引擎里那一份不会自己消失 → **同一内容出现两遍** |
-| ② | 用户："中途输出出现了错乱" | 块按 `contentIndex` 全局编号，而它在 pi 里是**每条助手消息从 0 重新开始**的 → 第二条消息的思考追加进第一条的思考行（两段连成一句）、工具调用追加进第一条的工具行（**静默吃掉**一个工具行） |
-| ③ | 工具要等执行完才出现 | 工具行由 `toolResult` **消息**渲染，助手消息里的 `toolCall` 块 `return null` |
-
-（流式正文的渲染另有一条演进：2026-09-24 起**流式途中也渲染 Markdown**，走增量解析，
-见 §5.1 —— 那时它还是纯文本。）
-
-复现记录（同一轮两次助手消息 + 一次工具执行，全部走真实帧通道）：
-
-```
-转正行 0  思考 · 先看看目录里有什么          ← 第一条助手消息（React 渲染）
-转正行 1  运行命令 · ls -la                  ← 工具结果（React 渲染）
-实时行    思考 · 先看看目录里有什么现在读源码  ← ① 与行 0 重复；② 两条消息的思考连成一句
-实时行    运行命令 · ls -la                  ← ③ read 的调用被并进 bash 那一行，整行消失
-```
-
-现在的三条口径：
-
-- **内容在 store，DOM 只是视图**：帧写的是 `byId[pendingId].live[contentIndex]`，
-  节点被虚拟化卸载 / 面板被摘出 DOM 都无所谓 —— 重新渲染时按槽位重建
-  （"节点身份"这类 bug 从结构上消失，`attach`/`detach`/回调 ref 那一套也不用存在了）；
-- **槽位编号是消息内的** `contentIndex`：与 pi 的 `AssistantMessage.content` 下标一一对应，
-  所以转正前后 React key 不变；
-- **一轮的边界由事件层认**：`message_start` 建行、`message_end` 就地转正、`agent_start`
-  把掉队的流式行落定（`tabEvents` 里按到达顺序处理，那里有 IPC 的顺序保证）。
-
-**单帧代价**：一次 store 写入 + 一次 `appendData` 级别的字符串拼接；订阅面只有那一行
-（行组件用 `useRowMsg` 选自己那一行的切片，immer 让其余行引用不变）。
-转录本体与虚拟化器**不会**因为一个 token 重渲染：`ids` 的身份只在结构变化时变。
-
-**工具行是一行、不是两行**：助手消息里的 `toolCall` 块从它出现（`toolcall_start`）就渲染成
-`ToolRow`（`data-state="running"`），结果到达时按 `toolCallId` **并进同一行**
-（`toolResults` 索引），React key 不变、不重挂 —— DSH 的工具行就是这个生命周期。
-结果**不在当前窗口**时（分页从半途开始）才退化成单独一行。
+- **内容在 store，DOM 只是视图**：帧写 `byId[pendingId].live[contentIndex]`，节点被虚拟化卸载 / 面板被摘出 DOM 都无所谓，重新渲染按槽位重建；不需要 `attach`/`detach`/回调 ref 那套 DOM 引擎。
+- **槽位编号是消息内的 `contentIndex`**：与 pi 的 `AssistantMessage.content` 下标一一对应，转正前后 React key 不变；`live` 块按 `kind`（text/thinking/tool）渲染，文本流式走 `StreamingMarkdown`（§5.1）。
+- **一轮的边界由事件层认**：`message_start` 建行（若上一轮还遗留未转正的 pending 行，先就地落定、内容不丢）、`message_end` 就地转正、`agent_start` 置 `streaming` 与时钟起点、`agent_settled` 结束本轮并兜底落地掉队行（`tabEvents` 按到达顺序处理，同一 IPC 通道保证顺序）。`piggy:resync` 前先丢掉 `interrupted` 行与 pending 行，再灌 entries。
+- **工具行是一行、不是两行**：助手消息里的 `toolCall` 块从 `toolcall_start` 就渲染成 `ToolRow`（`data-state="running"`），结果到达时按 `toolCallId` 并进同一行（`toolResults` 索引），React key 不变。结果**不在当前窗口**时（分页从半途开始）才退化成单独一行。
+- **单帧代价**：一次 store 写入 + 一次字符串拼接；订阅面只有那一行（行组件只选自己行的切片，immer 让其余行引用不变）。转录本体与虚拟化器**不会**因为一个 token 重渲染：`ids` 身份只在结构变化时变。
+- 守卫：`transcript-live.test.tsx`（两条助手消息不串块、工具行不被吞、转正不重挂、流式文本在 store）、`ui:startup` 流式段。
 
 ### 3.3 store 之外的规则
 
-- 一切"当前输入框草稿"等 UI 态放组件局部 state / uiStore，不进 messagesStore；
-- React Compiler 负责组件级 memoization；**禁止**手写 `useMemo` 包 store 派生（除非 profiling 证明必要），保持代码可被编译器分析；
-- **外部可变状态红线（M1 实测）**：render 中读取模块级可变状态（registry/Map/数组缓存）会被编译器当纯函数缓存首帧结果——此类读取必须走 store 订阅，或文件顶部声明 `"use no memo"`（案例：CommandRegistry 面板空列表，09 §3.2）。
+- 输入框草稿、面板开合、调色板/帮助/关于、主题、扩展 Widgets、待答提问、队列影子、todo、轨迹、Fleet 各归自己的 store/组件局部 state；`messagesStore` 只放转录结构与流式槽位。
+- React Compiler 负责组件级 memoization；**禁止**手写 `useMemo` 包 store 派生（除非 profiling 证明必要），保持代码可被编译器分析；`Row` 的切片选择器是刻意保留的订阅边界。
+- **外部可变状态红线**：render 中读取模块级可变状态（registry/Map/数组缓存）会被编译器当纯函数缓存首帧结果——此类读取必须走 store 订阅，或在文件顶部声明 `"use no memo"`（`CommandPalette` / `HelpOverlay` 即此例；见 09 §3.2）。
+- 前端红线（eslint）：`pi:frame` 处理路径（`lib/ipc.ts` / `lib/tabEvents.ts` / `stores/messages.ts` / `lib/coalesce.ts`）禁止 React 导入与 `useState`/`useReducer`/`setState`；禁止 `setInterval`；`features/chat/**` 禁 antd；`dangerouslySetInnerHTML` 仅 `CodeBlock` 的 Shiki 输出（§5.2/§9）。
+- IPC 封装在 `lib/ipc.ts`（Tauri 直通；浏览器模式切 `lib/mockBackend.ts`）；`ipc-names.test.ts` / `ipc-mock-coverage.test.ts` 静态核对命令名、mock 覆盖与 `TAB_SCOPED`，mock 不得比真实后端宽松。
 
 ## 4. 流式渲染管线（渲染分帧核心）
 
@@ -1062,177 +576,105 @@ interface MessagesState {
 
 ```
 pi:frame:{tabId}（≤60Hz）
-  → lib/ipc 帧解码（zod 轻校验：只校验 envelope，不校验文本内容）
-  → messagesStore.applyFrame(tabId, frame)      // 写进**流式那一行**的 live 槽位
+  → lib/ipc 订阅；帧对象原样交 tabEvents（前端不做逐帧 zod 解析）
+  → messagesStore.applyFrame(tabId, frame)      // 只写 pending 行的 live 槽位
       signals        → 建槽位（text / thinking / tool），定块的形状
       text/thinking  → live[contentIndex].text += delta
       toolArgs       → 同上（原始 JSON）；够完整时解析一次供摘要用（toolRowModel）
-      usage          → 不消费（状态栏走 get_session_stats）
-  → React：只有那一行重渲染（行切片订阅）
-  → useTranscriptScroll 的内容提交对账：还在跟随就贴底（决定要不要写 scrollTop）
+      usage          → 不消费（状态行走 pi_get_session_stats）
+  → Row 切片订阅：只有那一行重渲染
+  → TranscriptViewport 内容层 ResizeObserver / reconcile：跟随态贴底，读者接管不动
 ```
 
-⚠️ **后台 tab 的帧照收**（2026-09-23 改）：以前 `tabEvents` 里写着
-`if (activeTabId === tabId)`，切走那段时间的增量直接丢 —— 切回来那一轮缺一段。
-现在没有可见节点时只是往 store 里累积字符串（不触发任何布局）。
+- **后台 tab 的帧照收**（`tabEvents` 不按活动 tab 过滤）：没有可见节点时只是往 store 累加字符串，不触发布局；切回来不会缺一段。
+- **`hasNewer` 换窗期间**：不建流式行、不追加实时提交（窗口不在尾部）；回最新时整页重载。
+- 帧与 commit 走不同的 Rust 通道；`agent_start` 与紧随其后的帧走同一 IPC 通道，到达顺序即发送顺序（事件层据此认轮次边界，§2.1.5/§3.2）。
 
 ### 4.2 帧内工作量上界
 
-单帧工作 = 1 次 store 写入（N 个槽位的字符串追加，N ≤ 该 16ms 内到达的帧合并后的项数，
-由 Rust 合帧器保证 ≤60 帧/秒）+ 那一行的重渲染。**与历史消息数无关**
-（转录的 `ids` 身份不动，虚拟化器不重算）、**与输出 token 速率近似无关**（合帧器削峰）。
-这就是"任何一帧的工作量有上界"的准确含义。
+单帧工作 = 1 次 store 写入（N 个槽位的字符串追加，N ≤ 该 16ms 内到达的帧合并后的项数，由 Rust 合帧器保证 ≤60 帧/秒）+ 那一行的重渲染。**与历史消息数无关**（`ids` 身份不动，虚拟化器不重算）、**与输出 token 速率近似无关**（合帧器削峰）。这就是"任何一帧的工作量有上界"的准确含义：流式文本、工具行、思考行都只改自己那一行；markdown 增量解析只重解析尾部（§5.1）；内容长高最多触发一次内容层 resize 与跟随判定。
 
 ### 4.3 流式行转正（commit）
 
 `message_end` 到达（`pi:commit` 通道）：
 
-1. 权威消息填进**流式那一行**（`finishPending`）：`message = m`、清 `live`、补
-   `toolCalls` 索引与去重键。**行的 id 与下标都不变** —— 没有"撤下来再放上去"这一步，
-   也就没有闪烁与重复；
-2. 于是 React 只是把同一行的 props 换掉：文本从纯文本（`<p class="pg-live-text">`）
-   变成 markdown（`Markdown`）、思考/工具行从流式形态换成落定形态（同一套组件）；
-3. 焦点滚动策略：内容长高时**跟随意图**说了算（`following` 为真才贴底；
-   读者接管过就不动他的位置，右下角给「回到底部」）。
+1. 权威消息填进**流式那一行**（`finishPending`）：`message = m`、清 `live`、补 `toolCalls` 索引与去重键（`toolResults` 随 `toolResult` 行登记）。**行的 id 与下标都不变**——没有"撤下来再放上去"，没有闪烁与重复。
+2. React 只把同一行的 props 换掉：流式文本 `StreamingMarkdown` → 落定 `Markdown`；思考/工具行从流式形态换到落定形态（同一套组件、同一 key）。`message_end` 的 `stopReason`/`errorMessage` 触发失败卡片；操作行（复制/时间）只在落定后出现。
+3. `agent_settled` 结束本轮（`streaming=false`、`turnStartedAt=null`），并兜底落地"还挂着流式行"的轮次（§2.1.5）、撤掉 retry/compaction 提示行、清待答提问。
+4. 滚动由**跟随意图**决定：内容长高时 `following` 为真才贴底；读者接管过就不动他的位置，右下角给「回到底部」（§2.1.1）。
 
 ### 4.4 工具执行增量
 
-`tool_execution_update.partialResult` 是**累积量**（协议语义，02 §4.1）：ToolCard 内维护一个小的"输出区"组件，同样走瞬态直写（整段替换文本节点内容，内容 ≤ 上限 200 行/8KB，超出折叠 + "查看完整输出"交给系统打开/只读预览，不经过已删除的 asset 协议）。
+工具行的生命周期（`ToolCallRow` / `ToolRow`）：
+
+1. 助手消息的 `toolcall_start` 信号建 live 工具槽位，`ToolRow` 立刻出现（`data-state="running"`，标题 + 参数摘要；参数 JSON 逐步解析，够完整时给摘要）；
+2. 结果到达（`message_end` 的 `toolResult` 或窗口外兜底的 `toolResult` 行）→ `toolResults` 索引按 `toolCallId` 接上 → 同一行 `data-state` 变 `ok`/`error`，展开才渲染代码卡片/diff；`toolCallId` 不变、React key 不变；
+3. `bash` 行在结果到达前也可展开查看**完整命令**（`CommandBlock` + 独立复制，§5.2）；`tool_execution_start` 目前只被轨迹消费。
+
+**当前缺口**：`tool_execution_update.partialResult` 已在协议与 Rust 分派里存在，但转录尚未渲染累积中的工具输出——执行中只显示运行态（与完整命令，若是 bash），输出在结果落地时一次出现。不要按"工具卡片会逐段刷新输出"理解当前页面。
 
 ### 4.5 长会话与考古
 
-- 转录**已经按页装载**（§2.1.1、03 §2.19）：打开只读会话文件的尾部一页，
-  往上的历史点「加载更早」再读；压缩在历史里是一行可见的"上下文已压缩"，并且**带全细节**
-  （此前 token、保留边界 `firstKeptEntryId`、涉及文件、摘要调用用量、可展开的摘要全文，
-  见 03 §2.19/§3.0f）。数字口径：这一行是账本行（精确到个位），轨迹表格那行才用 K 缩写；
-  **`systemMessage` 永不进转录**（压缩后的整份系统提示词）；
-- 读到哪记到哪：**会话内切标签**已经做到（行锚点，见 §2.1.1 第 8 条），
-  **跨重启**仍未做（DSH 把阅读位置存进 store，重开会话回到原位；Piggy 重开一律贴底）；
-  另外"跳到很久以前的某一轮"仍只能一页页往上翻；
-- "考古模式"（右栏或抽屉）：`get_entries` 游标分页（每次 200 条，向上滚动加载），只读渲染；
-- 分支树：**2026-09-24 移除**。原计划是 `get_tree` + 自绘缩略图，但 RPC 只有 fork/clone/switch、**没有**就地分支导航（02 §5.2 的 C11），于是它只能是一棵点不动的只读树。真要做，得先有"就地切分支"的协议入口。
+- 转录**按页装载**（§2.1.1、03 §2.19）：打开只读尾部一页，往上的历史点「加载更早」再读；压缩在历史里是一行可见的「上下文已压缩」，带全细节（此前 token、保留边界 `firstKeptEntryId`、涉及文件、摘要调用用量、可展开的摘要全文，03 §2.19/§3.0f）。数字口径：对话里的压缩行是账本行（精确到个位），轨迹摘要行用 K 缩写；**`system` 消息永不进转录**。
+- 读到哪记到哪：会话内切换面板按行锚点还位置；跨重启按"会话文件 + 行字节偏移"恢复（§2.1.7）。跳到很久以前的某一轮走刻度梯换窗（§2.6）。
+- 没有独立的"考古模式"（`get_entries` 游标分页视图）；`get_entries` 只用于轨迹快照（§1.10）。
+- 没有分支树视图：pi RPC 没有"就地切换分支"的入口（02 §9 C11），只读树没有可操作项；要做得先有该协议入口。
 
-### 4.6 流式的内容活在 store 里（2026-09-23 用户报"有时候不会滚动输出？会等到完成后再全部输出"）
+### 4.6 流式的内容活在 store 里
 
-那段历史的现场：实时行是转录的**最后一行**、由虚拟化渲染。读者往上滚出窗口、或这一轮在
-窗口外开始流式，这个节点就会被**卸载**；回到窗口时 React 给的是**另一个新节点**。
-当时的 `lib/live` 把累积文本写进 **DOM 节点**，挂载点换了 effect 不会再跑，引擎从此往被摘掉的
-那个节点写字。实测序列（真 Chromium 探针）：
+结构性的约束：流式文本只存在 `messagesStore` 的 `live` 槽位里（§3.2），DOM 是它的视图；节点卸不卸载、换不换都不影响内容。以下纪律与实现无关：
 
-```
-… 15/15 → -1/20 -1/25 -1/35 -1/40 → 40/40 45/45 48/48     修复后（回来时补齐）
-… 15/15 → -1/20 -1/25 -1/35 -1/40 → 11 11 11             修复前（那一行只剩 "assistant ▌"）
-```
+1. **没有布局就没有"底部"**：`clientHeight === 0` 时不写 `scrollTop`、不采样（`TranscriptViewport.readMetrics()` 返回 `null`，所有读写路径变成空操作）；否则 0/0/0 会被读成"已经贴着底"，对后台 tab 是白做功，对可见性切换是假基线。
+2. **一轮的边界由事件层认**（`message_start` / `message_end` / `agent_start`），渲染侧不能"下一帧再清"来替代——清晚了会把新一轮开头已经收到的帧抹掉。
+3. **后台 tab 的帧照收**（§4.1）；切走再切回不丢内容。
 
-2026-09-24 的重整把这条**结构性地**去掉了：内容活在 `messagesStore` 的 `live` 槽位里
-（§3.2），DOM 只是它的视图。节点卸不卸载、换不换，都与内容无关 —— 不存在"写到被摘掉的
-节点上"这种状态，也不需要 `attach`/`detach`/回调 ref 那一套补丁。
-
-留下的两条纪律（与实现无关，是这个界面本身的约束）：
-
-1. **没有布局就没有"底部"**：`clientHeight === 0` 时不许写 `scrollTop`，也不许采样
-   （0/0/0 会被读成"已经贴着底"：对后台 tab 是白做工，对可见性切换是假基线）
-   —— `TranscriptViewport.readMetrics()` 在这种时刻返回 `null`，所有读写路径因此变成空操作；
-2. **一轮的边界由事件层认**（`message_start` / `message_end` / `agent_start`），
-   渲染侧只能"下一帧再清"，没有到达顺序的保证。
-
-守在上面的断言：门禁第 19 段按"**通道发出的字数 − 可见字数**"对账（与分片节奏、
-`setTimeout` 抖动无关），并在这一轮结束时要求 `data-streaming` 撤掉、那段文本在转录里
-**只出现一次**（"实时一份 + 提交一份"就是用户报的"最后打印"）。单测见
-`transcript-live.test.tsx`（两条助手消息不串块、工具行不被吞、转正不重挂）。
+守卫：`src/test/transcript-live.test.tsx`；`ui:startup` 的流式段按"通道发出的字数 − 可见字数"对账，并要求这一轮结束时 `data-streaming` 撤掉、文本在转录里**只出现一次**（"实时一份 + 提交一份"就是重复打印）。
 
 ## 5. Markdown 与富内容渲染
 
 ### 5.1 流式**也**渲染 Markdown（增量解析）
 
-两段都渲染 Markdown，只是走不同的解析路径：
+两段都渲染 Markdown，走不同解析路径：
 
-- **流式阶段（`live` 槽位）** → `StreamingMarkdown`：**冻结前缀 + 只重解析尾部**
-  （`IncrementalMarkdownParser`，DSH `ui-primitives/src/markdown/incremental.ts` 的同构实现）。
-  每帧只 lex 最后 1~2 个块，已经画好的块**连 React 元素一起复用**；
-- **转正阶段** → `Markdown`：`marked.lexer()` 整段 → token 树 → React 元素，`memo` 住
-  （文本不变就不重解析）。引用式链接 / 脚注在流式期间是字面，靠这一次全量解析自愈。
+- **流式阶段（`live` 槽位）** → `StreamingMarkdown`：`IncrementalMarkdownParser` 冻结前缀 + 只重解析尾部（DSH `ui-primitives/src/markdown/incremental.ts` 同构）。`UNSTABLE_TAIL_BLOCKS = 2`：至少留最后 2 个块继续重解析；切点必须落在**空行之后**（或文末），否则跨块的块会变义（`标题\n---` 被切成段落+分隔线、缩进代码丢缩进、列表惰性续行被切断）。已冻结的块连 **React 元素**一起复用（引用不变 → React 跳过子树），不是只缓存解析结果。非追加输入、换了行身份（`memoryKey` 变）或文本缩短时整段重置；畸形 markdown 退回纯文本，不白屏。
+- **转正阶段** → `Markdown`：`marked.lexer()` 整段 → token 树 → React 元素，`memo` 住（文本不变不重解析）。引用式链接 / 脚注在流式期间是字面，靠这次全量解析自愈；流式中折叠过的代码块用同一 `memoryKey` 在转正后仍记得。
 
-> 早期的口径是"流式纯文本、转正才 parse"，理由是"中间态的 Markdown 是非法文法，
-> 每个 delta 跑一遍 parser 必然抖动且浪费 CPU"。前半句对，后半句只对**全量** parse 成立
-> （2026-09-24 修正）：5.8KB 全文 ≈ **541 µs/次**，80 字符尾部 ≈ **11 µs/次**；
-> 1.47KB 文档按 24 字符/帧流式，解析字符数少 **90.4%**。而"抖"的真正来源不是解析、
-> 是**重挂** —— 每帧重建整棵树会让上面已经画好的标题/表格一起闪。
+三条实现约束：
 
-三条实现约束（都不是可选项）：
+1. **键 = 块的绝对源偏移**（`marked` token 的 `raw` 累加严格等于源串长度）。用下标不行：前面的块一合并/拆分，后面所有下标都变 → 全部重挂。
+2. **冻结段与尾部拼成同一个数组**再交给 React。写成 `{frozen}{tail}` 两个兄弟数组时，React 会按"第几个数组"给隐式键加前缀，同一个块从尾部挪进冻结区就变成换键 → 卸载重建。
+3. **流式中的围栏代码块不上色**，也不做"长输出默认折叠"的自动判定（等这块长完再判）——见 `CodeBlock` 的 `streaming`。
 
-1. **键 = 块的绝对源偏移**（`marked` 的 token 带 `raw`，累加严格等于源串长度，实测过）。
-   用下标不行：前面的块一合并/拆分，后面所有下标都变 → 全部重挂；
-2. **切点必须落在空行之后**（或文末）：就地切开会让"跨块的块"变义（`标题\n---` 被切成段落 +
-   分隔线、缩进代码丢掉缩进、列表惰性续行被切断）。单测把 setext / 未闭合围栏 /
-   引用定义在后面 / 惰性续行 / 缩进代码 / 表格混排六种构造逐个流式跑，判据是
-   **冻结区的 DOM 节点身份不变**（不是"内容一样"——整棵重建但内容恰好一样正是要拦的那种）；
-3. **冻结段与尾部要拼成同一个数组**再交给 React。写成 `{frozen}{tail}` 两个数组兄弟时，
-   React 会按"第几个数组"给隐式键加前缀，同一个块从尾部挪进冻结区就变成换键 → 卸载重建
-   （实测：标题在冻结那一帧闪掉）。
+代价（固有，不是 bug）：尾部 1~2 块会看到"字面符号 → 成形"的跳变（半截 `**加粗`、未闭合表格先按字面显示，补齐后成形）；DSH 同样，只是不稳定区压到 2 块。
 
-代价（**固有**，不是 bug）：尾部 1~2 块里会看到"字面符号 → 成形"的跳变 —— 半截的 `**加粗`、
-没闭合的表格先按字面显示，补齐后变成粗体/表格。DSH 也一样，它只是把不稳定区压到 2 块。
-另外**流式中的围栏代码块不上色**（内容每帧都在变，shiki 每帧重跑一遍纯属白烧 CPU），
-也不做"长输出默认折叠"的自动判定（等这块长完再判）—— 见 `CodeBlock` 的 `streaming`。
+**为什么是 marked，且只当 parser 用**：`marked.parse()` 出 HTML 串 → `dangerouslySetInnerHTML` 要额外引 sanitizer，还挂不上自有组件（围栏没法直接换成 `CodeBlock`、链接只能事件委托）。本仓用 `marked.lexer()` → token 树逐节点出 React：不产生 HTML 字符串、原始 HTML 只当文本、围栏直接进 `CodeBlock`、外链走宿主命令。语法覆盖 = marked 的 **GFM**（表格 / 任务列表 / 删除线 / autolink 全开），`breaks: false`、同步解析。选择 marked 的理由是 GFM 覆盖、解析速度与产物体积都满足预算，且少一层依赖；代价是 KaTeX / 脚注不支持（Piggy 当前不用）。
 
-**为什么是 marked，且只当 parser 用**（2026-09-23 用户："直接用 marked，micromark 太小众了"）：
+四条硬规则：
 
-| | 做法 | 代价 |
-|---|---|---|
-| ❌ 常见写法 | `marked.parse()` 出 HTML 串 → `dangerouslySetInnerHTML` | marked 自己 README 第一条警告就是"**不 sanitize 输出 HTML**，请配 DOMPurify"（`marked/README.md:54`）→ 多一个 sanitizer 依赖 + 一条 `innerHTML` 信任边界；而且**挂不上我们的东西**：围栏没法直接换成 `CodeBlock`、链接只能事件委托 |
-| ✅ 本仓 | `marked.lexer()` → 走 token 树，逐节点出 React | 自己写 ~150 行映射（本文件下面的规则），换来：**全仓无 `dangerouslySetInnerHTML`**、原始 HTML 只当文本、围栏直接进代码卡片、外链走宿主命令 |
+1. **原始 HTML 不进 DOM**：`html` token 按纯文本渲染（`<script>`、`<img onerror>` 都只是字面量）；Markdown 路径不产生 HTML 字符串。
+2. **URL 白名单**：链接只认 `http:` / `https:` / `mailto:`，图片只认 `http:` / `https:`；其余（`javascript:` / `data:` / `file:` / 锚点 / 相对路径）降级成纯文本并显示原地址（图片显示替代文本）。
+3. **链接点击不导航 webview**：`preventDefault()` → 宿主命令 `open_external_url`（Rust 侧 `validate_external_url` 再校验 scheme）。
+4. 围栏 → 我们自己的代码卡片（§5.2：shiki 按需高亮 / 折叠 / 复制 / 行数）；转义与高亮 HTML 是唯一允许进入 DOM 的 HTML 路径（`CodeBlock` 的 Shiki 输出）。
 
-语法覆盖 = marked 的 **GFM**（表格 / 任务列表 / 删除线 / autolink 全开）。四条硬规则：
-
-1. **原始 HTML 不进 DOM**：`html` token 按纯文本渲染（`<script>`、`<img onerror>` 都只是字面量）；
-2. **URL 白名单**：链接只认 `http:` / `https:` / `mailto:`，图片只认 `http:` / `https:`；
-   其余（`javascript:` / `data:` / `file:` / 锚点 / 相对路径）**降级成纯文本并显示原地址**；
-3. **链接点击不导航 webview**：`e.preventDefault()` → 宿主命令 `open_external_url`
-   （Rust 侧 `validate_external_url` 再校验一次 scheme，前端被绕过也没用）；
-4. 围栏 → 我们自己那块代码卡片（§5.2：shiki 按需高亮 / 折叠 / 复制 / 行数）。
-
-数字（本机实测，同一样本 7 KB 的长回答）：marked 解析 **0.43 ms**，
-micromark+mdast 是 **5.19 ms**（12×）；打包后 parser 栈 min+gzip
-**12.9 KB vs 23.1 KB**。这也解释了为什么最终换成 marked。
-
-> ⚠️ 加了新依赖之后，**正在跑的 Vite dev server 必须重启**（并清 `node_modules/.vite`）：
-> 预打包缓存会拿着旧版本树继续服务，运行期报出 `this.getData is not a function`
-> 这种版本错配，而 vitest（走 SSR transform）全绿 —— 又是一次"单测绿、真机红"。
-> 2026-09-23 换 parser 时踩过（缓存比依赖修复早 19 秒生成）。
+守卫：`markdown.test.tsx`（含冻结区 DOM 节点身份不变、setext / 未闭合围栏 / 引用定义在后 / 惰性续行 / 缩进代码 / 表格六种构造的流式逐字符用例）、`codeblock.test.tsx`。
 
 ### 5.2 代码块
 
 **高亮（`highlight.ts` + `CodeBlock.tsx`）**
-- Shiki **按需**：core + oniguruma 引擎 + 语言包全部动态 import，初始包不含任何语法；
-- 语言表是**静态字面量** `import('shiki/langs/x.mjs')` × 86（`highlight.ts` 的 `LOADERS`）。
-  **不许写回** `` import(`shiki/langs/${id}.mjs`) ``：裸说明符 + 变量，Vite 的
-  dynamic-import-vars 不分析裸说明符，产物原样保留 → 浏览器抛
-  `Failed to resolve module specifier` → 被 catch 吞成纯文本。这就是 2026-09-23 那次
-  「高亮从来没生效过、且控制台零错误」的根因，见 docs/15 规矩 22；
-- 别名归一（`bash→shellscript`、`ts→typescript`、`c++→cpp`、`text→不高亮`…）；
-  不认识的语言**界面明说"未收录此语言"**，加载失败**明说"未能高亮"** + `console.warn`，
-  绝不静默降级；
-- 全局 LRU 上限 16 语言（shiki 不能卸载语言，超限整体重建）；
-- 进入视口才高亮（IntersectionObserver；无 IO 的环境直接高亮，不少一层功能）。
 
-**diff 的"部分高亮"**
-- `diffLineKind()` 逐行判 `add / del / hunk / meta / ctx`，经 shiki `transformers[].line`
-  打在 `<span class="line">` 上（**不是**拿字符串切 HTML）；
-- 判定顺序关键：`+++`/`---` 是**文件头**，必须先于 `+`/`-` 判掉，
-  否则 `+++ b/x.go` 会被当成"新增了一行"；
-- 底色取 VS Code Dark+/Light+ 的 `insertedLineBackground` / `removedLineBackground`，
-  透明度压到 0.15 上下（`--pg-diff-*-bg`），左侧加 3px 色条。
+- Shiki **按需**：core + oniguruma 引擎 + 语言包全部动态 import，初始包不含语法；语言表是**静态字面量** `import('shiki/langs/x.mjs')`（`highlight.ts` 的 `LOADERS`，当前 86 门），**不许写成模板变量**：Vite 的 dynamic-import-vars 不分析裸说明符，产物原样保留 → 浏览器抛 `Failed to resolve module specifier`，代码块落到「未能高亮」而不是正常高亮。新增语言 = 往表里加一行。
+- 别名归一（`bash→shellscript`、`ts→typescript`、`c++→cpp`、`text→不高亮`…）；不认识的标签**界面明说"未收录此语言"**，加载失败**明说"未能高亮"** + `console.warn`，不静默降级。
+- 全局 LRU 上限 16 语言（shiki 不能卸载语言，超限整体重建 highlighter）；进入视口才高亮（IntersectionObserver；无 IO 环境立即高亮）；双主题 `github-light` / `github-dark` 走 CSS 变量，换主题零重解析。
+- **diff 的部分高亮**：`diffLineKind()` 逐行判 `add / del / hunk / meta / ctx`，经 shiki `transformers[].line` 打在 `<span class="line">` 上（不切 HTML 字符串）；判定顺序先 `+++`/`---` 再 `+`/`-`（文件头不是增删行）；底色取 VS Code Dark+/Light+ 的增删背景（`--pg-diff-*-bg`，透明度约 0.13–0.15）+ 左侧 3px 色条（`--pg-diff-*-gutter`）。
 
-**折叠（长内容必须够得到，规矩 21）**
-- 标题栏常驻折叠开关（≥6 行才出现，避免碎块噪音）；
-- `> AUTO_COLLAPSE_LINES (40)` 行**默认折叠，但内容全部在 DOM 里**（可 Ctrl+F / 可选中 / 可复制）；
-- 正文 `max-height: 420px`，实际超高时压底给"显示更多"。**量的是 `<pre>` 不是外层 body**：
-  限高长在 `pre` 上，量外层恒得到"没超高"，按钮永远不出现（第一版就这么写错了）；
-- 病态超长（`> MAX_RENDER_LINES (4000)`）**显式截断并说清截了多少** + "仍要全部显示"。
+**折叠（长内容必须够得到）**
 
-**工具结果是"窄行 + 展开"**（2026-09-23 用户："多消息以及多工具消息的情况下，主工作区
-空间利用率非常低，能不能跟 dsh 一样，用窄窄的可展开的折叠？"）：
+- 标题栏常驻折叠开关：`collapsible` 或 ≥6 行时出现；标题栏左侧语言/标题 + 行数 + 高亮状态，右侧折叠 + 复制（24×24）。
+- `> AUTO_COLLAPSE_LINES (40)` 行**默认折叠**（只判定一次；流式中不判；用户已展开过则不再自动折；选择由 `rowMemory` 跨卸载记住）。折叠只改显示（`display:none`），全部行仍在 DOM（`ui:startup` 核对折叠后 DOM 行数不丢）；展开后全部可见可选。
+- 正文 `max-height: 420px`，实际超高时压底给「显示更多/收起」。**量的是 `<pre>` 不是外层 body**（限高长在 `pre` 上，量外层恒得"没超高"）。超过 420px 只压可视高度、不截断内容，展开后可 Ctrl+F / 选中 / 复制。
+- 病态超长（`> MAX_RENDER_LINES (4000)`）**显式截断并说清截了多少** + 「仍要全部显示」。
+
+**工具结果是"窄行 + 展开"**：
 
 ```text
 ▸ 读取     · src/module1.ts                    ← 折叠：24px 一行
@@ -1242,128 +684,57 @@ micromark+mdast 是 **5.19 ms**（12×）；打包后 parser 栈 min+gzip
            其它行是完整结果（代码卡片：高亮 / 行数 / 复制 / 超高展开）
 ```
 
-- 几何逐条照抄 DSH：`ui-primitives/src/DisclosureRow.module.css` 的 **24px 行高 /
-  16px 前导框（字形 14）/ 标题 13px/24px `flex:none`**，`ui-tool/.../ToolRow.module.css`
-  的 **2×2 圆点 `margin: 0 8px` + 摘要 `flex:1` 单行省略号**；折叠时前导框显示**图标**、
-  hover/聚焦换成**下箭头**（`DisclosureRow` 的 `.iconIdle` / `.chevronHover`）；
-- 标题与摘要的表在 `features/chat/toolRowModel.ts`，逐条对应 DSH
-  `ui-tool/.../models/tool-call-model.ts` 的 `TOOL_VARIANTS` / `VARIANT_TITLE_KEYS` /
-  `SUMMARY_KEYS`（中文标题取自 `ui-conversation/.../locales.ts:290-296`）；
-  参数键按 **pi 的 schema** 写（`bash.command` / `read.path` / `grep.pattern`…）；
-- **摘要要的是调用参数，而参数在上一条助手消息里**（toolResult 只有
-  `toolCallId/toolName/content/isError`）→ `stores/messages.ts` 的 `register()` 顺手建
-  `toolCalls` 索引（`toolCallId → {name, args}`，三条路径都会经过它：hydrate / 分页 / 实时）。
-  索引断掉时**退到结果首行**并标 `data-summary-source="result"`——绝不编一个命令出来；
-- 失败行取**结果首行**并标红（DSH 的 `errorSummary`）；
-- **bash 的展开正文先显示完整命令**（`features/chat/ToolRow.tsx` 的 `CommandBlock`）：
-  折叠摘要按 DSH 口径只取首行，多行脚本真正跑的是什么只能从展开后的正文看 ——
-  命令原文用 `pre-wrap` 全部显示，复制按钮放在命令块自己的头部（复制命令，不是复制输出；
-  输出卡片仍保留自己的复制）。命令行还没结束时也允许展开：命令在调用参数里，
-  不必等结果（长命令最常见的诉求就是"它到底在跑什么"）；
-- **折叠 = 正文不挂载**（2026-09-24 改为与 DSH 一致）：DSH 的 `DisclosureRow` 就是
-  `{open && children}`。本仓此前用 `hidden="until-found"` 把正文留在 DOM 里（想让 Ctrl+F
-  搜到折叠内容），那是自己发明的路子，代价是每个折叠行都要渲染一遍长正文；
-  现在折叠时那块代码卡片**根本不存在**（`IntersectionObserver`/shiki 自然也都不跑）。
-
-实测（真浏览器，同一段 3 轮 / 9 个工具的会话）：单行 **24px**、连续三行 **72px**；
-改之前一个 6 行 `read` 结果占 **258px**、3 行 `bash` 占 **201px**（每块还带 16px 上下外边距）。
-门禁 `ui:startup` 的 `compact` 段把这些数字钉住（行高 ≤26、三行 ≤76、折叠时正文**不在
-DOM 里**、点开出现代码卡片、再点收起）。
-
-**什么**是这块卡片：`inferToolLang()` 按内容认 diff、按 toolName 认 shell，其余纯文本 ——
-三者都拿到折叠 / 行数 / 复制 / 超高展开。已知缺口：pi 的 toolResult **不含路径**
-（真机取样只有 `toolCallId/toolName/content/details/isError`），所以 `read`/`write` 的结果
-没法按文件扩展名选语言，只能保持纯文本（不瞎猜颜色）。
-
-**标题栏**：左侧语言（或 toolName）+ 行数 + 高亮状态，右侧折叠 + 复制（各 24×24）。
+- 几何对齐 DSH：`DisclosureRow` 的 **24px 行高 / 16px 前导框（字形 14）/ 标题 13px/24px `flex:none`**，`ToolRow` 的 **2×2 圆点 `margin: 0 8px` + 摘要 `flex:1` 单行省略号**；折叠时前导框显示图标、hover/聚焦换下箭头（`DisclosureRow` 的 `.pg-drow-icon` / `.pg-drow-chevron`）。
+- 标题与摘要表在 `features/chat/toolRowModel.ts`，逐条对应 DSH `tool-call-model.ts` 的 `TOOL_VARIANTS` / `VARIANT_TITLE_KEYS` / `SUMMARY_KEYS`；参数键按 pi 的 schema 写（`bash.command` / `read.path` / `grep.pattern`…）。
+- **摘要要的是调用参数**（toolResult 只有 `toolCallId/toolName/content/isError`）→ `stores/messages.ts` 的 `register()` 建 `toolCalls` 索引（hydrate / 分页 / 实时都经过）；索引断掉时**退到结果首行**并标 `data-summary-source="result"`，绝不编命令；失败行取结果首行并标红。
+- **bash 展开正文先显示完整命令**（`CommandBlock`）：折叠摘要只取首行；命令原文 `pre-wrap` 全显，复制按钮在命令块自己头部（复制命令，不是输出；输出卡片保留自己的复制）；命令还没结束时也允许展开。
+- **折叠 = 正文不挂载**（与 DSH 的 `{open && children}` 一致）：折叠时那块代码卡片根本不存在，`IntersectionObserver`/shiki 也不跑；因此 Ctrl+F 搜不到折叠的工具结果，与 DSH 一致。
+- 几何由 `ui:startup` 的 compact 段断言：工具窄行高 ≤26px、连续三行 ≤88px（DSH 节奏 24×3 + 6×2）、折叠时正文不在 DOM、点开出现代码卡片。`inferToolLang()` 按内容认 diff、按 toolName 认 shell，其余纯文本；pi 的 toolResult 不含路径，`read`/`write` 结果无法按扩展名选语言，保持纯文本。
 
 ### 5.3 特化内容
 
 | 内容 | 渲染 |
 |---|---|
-| edit 工具 `details.diff` | 卡片内自绘轻量行级 diff（不实例化 Monaco）；点击展开 Monaco DiffEditor 预览 tab（10 §2.1） |
-| 图片（ImageContent/附件） | `fs_image_data` 返回图片字节（Rust 侧工作区/确认/敏感目录闸门 + 魔数校验），前端转 Blob URL；点击灯箱 |
-| 文件路径（工具输出中的路径模式） | 可点击 → 只读预览（调 Rust 读文件，限定 tab 项目 cwd 内） |
-| bash 输出 | 等宽 + ANSI 基础色（轻量转换，非完整终端仿真） |
+| edit / write diff | 工具行内 `DiffBlock`（不实例化 Monaco）；改动标签页 `DiffView` + 自研 `FileDiff`（统一/并排、折行、无语法高亮）；数据与交互见 §2.1.3 |
+| 图片（ImageContent / 附件） | 协议内联 base64 按对象缓存转 Blob URL；带本地 `path` 的块走 `fs_image_data`（Rust 工作区/敏感目录闸门 + 魔数校验）→ 转 Blob URL；**不使用 Tauri asset 协议**；点击灯箱（`ImageLightbox`） |
+| 文件预览 | `fs_preview_read`（Rust 侧 5MB 上限与二进制判定：NUL / 控制字符 / 非 UTF-8 给占位与原因）；文本进 `MonacoHost` 只读实例；语言由 `langForPath` 判定；预览默认限工作区，工作区外需原生确认（03 §2.18） |
+| bash 输出 | `CodeBlock`（按 shell 语法静态高亮）+ `[exit N]`；不是完整终端仿真/ANSI 转义渲染 |
+| Markdown 内图片 | 仅 `http/https`（URL 白名单），渲染为普通 `<img>`，无灯箱 |
+
+**Monaco 挂载纪律**（细节见 10 §2）：Monaco 只服务**文件预览（只读）**与**高级设置 JSON 编辑器**；聊天/工具/diff 不实例化 Monaco。所有挂载点经 `features/common/MonacoHost`（`monaco-pool.ts`）：懒加载独立 chunk；**可见才创建**（dockview 不活动面板不建编辑器，切回来再建）；保留水位 `MAX_LIVE_EDITORS = 6`，超出回收最久没显示过的隐藏实例（全部可见时允许临时超水位，没有"已达上限"拒绝路径）；卸载即 dispose；语言定义 `ensureLanguage` 必须在 `editor.create` 之前 await（未注册语言会被静默降级为 plaintext）；导入必须用 `monaco-editor/editor/editor.api` / `editor.worker?worker` 规范说明符（深路径 `esm/vs/**` 在 0.56 的 exports 下会解析失败）；编辑器外壳颜色手工镜像 `tokens.css`，语法着色来自 `themes:sync` 生成的 `vscode-theme-tokens.ts`。守卫：`monaco-pool.test.ts`、`preview-lang.test.ts`、`preview-binary.test.tsx`；`ui:startup` 的 Monaco/预览段。
+
+文件预览头部：38px 一行（底 `0.5px` 发丝线），面包屑路径（目录灰、文件名亮）溢出用 `mask-image` 淡出（由测量加 `data-clipped`，不用省略号）；同一行显示语言；工具按钮 28px 圆钮、hover 才出底；「打开方式」`OpenPathAction` 用宿主文件关联/处理器列表（03 §2.11）。
 
 ## 6. antd 使用规范与主题（v6）
 
-- **版本**：antd **6.x（≥6.6）** + `@ant-design/icons` **v6 配套**（icons@6 与 antd@6 必须成对升级）；**不再需要** `@ant-design/v5-patch-for-react-19`（v6 原生支持 React 19）；
-- **主题机制**：v6 **默认纯 CSS 变量模式**（无需显式 `cssVar:true`）；单主题应用设 `hashed:false` 关闭样式散列；深浅切换 = 换 token 集，无组件重挂载；**M0 已实现暗/亮双主题切换**（`data-theme` + antd algorithm + `--pg-*` 变量集，uiStore 持久化）；VS Code 主题文件派生的完整管线 = M1（10 §2.4 一份四吃）；
-- **VS Code 形态覆写（冲突时以此为准）**：antd 全部 design token 由 VS Code 主题 JSON 派生（10 §2.4）——密度（紧凑 size）、圆角（borderRadius 2–4px）、去投影、字体（13px system-ui / mono）、focus ring（VS Code 风格 outline）；**token 调不平的场景改自研件**（已有：TabStrip/ViewRail/StatusBar/CommandPalette/Transcript 均为 antd-free）；
-- **GPU 纪律**：Modal/Drawer 的 mask blur 保持关闭（v6.3+ 默认已关，禁止显式开启；05 §5）；不用 antd `Splitter`（布局统一 dockview + react-resizable-panels，避免第二套分割系统）；
-- **允许 antd 的区域**：SideBarHost/RightBarHost 信息视图（Tree/Table 等）、Dialogs（Extension UI 弹窗）、Settings/Keymap/Fleet 工具 tab、通知；**禁止区域**：Transcript 消息子树、TabStrip、ViewRail、StatusBar、CommandPalette（§2 铁律）；
-- 按需引入：v6 ESM tree-shaking 自然覆盖；不引 pro-components；实现注意：v6 部分组件 `size="middle"` 改名 `"medium"`、List 已弃用（新 Listy）。
+- **版本**：antd **6.x** + `@ant-design/icons` **6 配套**（成对升级）；React 19 原生支持，不再需要 `@ant-design/v5-patch-for-react-19`。
+- **接入**：`App.tsx` 用 `ConfigProvider` 传 `theme={{ algorithm: dark/default, token: { borderRadius: 4, fontFamily: 'inherit', fontSize: 13 } }}`，外层 `antdApp` 提供 AppContext，`FeedbackBridge` 把 `message`/`modal` 静态调用桥到上下文实例（否则 toast 无主题/报错）。**没有**"一份 VS Code 主题 JSON 喂 antd/自研/Shiki/Monaco 全部消费方"的管线：外壳色与 `--pg-*` 来自 DSH 令牌（`styles/tokens.css`），Monaco 语法规则来自生成文件，Shiki 用 github-light/dark。
+- **主题切换**：`useUi.theme`（默认 dark，持久化 `localStorage('pg.theme')`）→ 根元素 `data-theme` 切换整套 `--pg-*` CSS 变量 + antd algorithm；`MonacoHost` 调 `monaco.editor.setTheme`（`piggy-dark`/`piggy-light`，`monaco-setup.ts` 手工镜像令牌）；`TerminalPane` 在主题变化时重读计算后的 CSS 变量重设 xterm theme；Shiki 双主题由 CSS 变量切换，不重解析；组件不重挂载。
+- **边界**：`features/chat/**` 禁止 antd（lint）；可在设置页、DialogRouter、`SessionsSidebar` 弹窗、`BashPanel`、`HelpOverlay`、`AboutDialog` 用 antd；`CommandPalette` / `SidebarRail` / `RightBar` / `EmptyEditor` / `SessionStatusLine` 自研或 antd-free。
+- **GPU / 交互纪律**：不用 antd `Splitter`（布局统一 dockview + react-resizable-panels）；Modal/Drawer mask blur 保持关闭（不在 CSS 里开启）；禁止 layout 属性动画与大面积 `backdrop-filter`（`TodoPanel`/`QueueDock` 的小面积 `--pg-menu` blur 属于面板底色）；动画只用 `transform`/`opacity`。不引 pro-components；ESM tree-shaking 按需引入。
+- **v6 API 注意**：部分组件 `size="middle"` 改为 `"medium"`；`List` 已弃用（新包名为 Listy，本仓按需自绘列表）；antd 的静态 `message`/`Modal` 必须走上文的上下文桥，不能直接调用。
+- 守卫：`feedback.test.tsx`、`codeblock.test.tsx`；`ui:startup` 的预览/设置/关于段在真布局与真实主题下量。
 
 ## 7. 输入区（Composer）
 
-- 多行自动增高：按 `scrollHeight` 量真实内容高度（长段落折行也算），**最多 8 行**
-  （196px = 8×24 + padding），超过才出滚动条；手动拖拽上限仍是 336px（与 CSS
-  `max-height` 同值）。**手动高度是下限**：内容没超过它就不动，超过了以自动高度优先
-  （2026-12-10 用户口径），双击把手回到纯自动档；
-  `Enter` 发送 / `Shift+Enter` 换行 / `Cmd+Enter` 流式中强制 steer（07 §3 冲突策略）；
-- **高度可拖拽（2026-12-10 用户要求）**：输入卡**顶边**是一条 8px 的命中区，向上拖变大、
-  向下拖变小，双击恢复"随内容自适应"。上下限 36 / 336px，与 CSS 的 `min-height` /
-  `max-height` 同值（`lib/composerSize.ts` 是唯一的算术出口；拖拽/键盘都走它）。
-  键盘可达：把手 `role="separator"` + `tabIndex=0`，`↑`/`↓` 每次 ±16px。
-  拖出来的高度只作为下限：内容超过它时会自动长高（最多 8 行），要完全回到自适应就双击。
-- **宽度与转录正文列同宽（2026-12-10 用户要求）**：`--pg-composer-max-w` 直接引用
-  `--pg-transcript-content-w`（920px），横向留白也一致（`24px + 预览滚动条让位 44px`）。
-  `SessionWorkspace` 把 `data-rail-side` 挂在 `.pg-workspace` 上，转录与输入卡读同一个
-  `--pg-rail-clearance` —— 开关滚动条时两列**同步**收放，不会出现输入卡宽出一条。
-- 斜杠命令：`/` 触发自动补全（`get_commands` 数据 + 内建 GUI 命令混排，标注来源 extension/prompt/skill/内建）。
-  **内建命令表在 Piggy 侧**（`lib/slashCommands.ts`，03 §3.0c）：pi 的 `get_commands` **只返回扩展/prompt/skill**，
-  它自己那 24 条内建命令不在协议里，所以 `/compact` 这类必须由界面补上——
-  选中「内建」且不需要参数的命令**立即执行**（走 `pi_compact` 等已有路径），需要参数的插入 `/name ` 等用户补；
-  扩展/prompt/skill 命令仍然插入名字后**发给 pi 解析**（Piggy 不重复实现）。
-  提交（Enter / 发送按钮）时先按指令拦一道（`isKnownSlashCommand` → `dispatchSlashInput`），
-  **只有认得的才拦**——否则用户发一条以 `/` 开头的路径会被误吞；
-  流式中 Enter 依旧不发送普通消息，但**内建指令仍可用**（它是客户端调用，不是插进回合的消息）。
-  **列表行为**（2026-09-23 按用户反馈修正）：匹配项**全部渲染进 DOM**，容器固定可见高度
-  （`max-height: 260px`）并 `overflow-y: auto` —— 「看得见的条数」是 CSS 的事，**不能**在数据层
-  用 `slice` 硬截断。旧实现 `.slice(0, 8)` + `overflow: hidden` + ↑↓ 被 `preventDefault` 掉却不做事，
-  装 pi-subagents 后命令涨到 50+ 条，第 9 条以后既看不到也够不着（用户截图反馈"无法滚动"）。
-  键盘：`↑`/`↓` 环绕移动选中项并自动滚进视野、`Enter`/`Tab` 应用选中项、`Esc` 关闭、悬停即选中；
-  `pi_get_commands` 是异步的，到达后要按当前输入重算一次，否则第一轮 `/` 永远显示空列表；
-  真滚动由 `ui:startup` 在浏览器里断言（行数 / `scrollHeight>clientHeight` / `scrollTop` 真的变了 /
-  滚到底最后一条落在可视区内）—— jsdom 测不了滚动（`scrollHeight` 恒为 0）；
-- 图片：粘贴/拖拽/选择 → `prompt.images`（尺寸与 mime 校验，超过 provider 限制前置拦截）。
-  **呈现与预览**（2026-10-15 用户："这个图片框从左侧起放置，鼠标移动上去显示缩略图，
-  点开展示大图"）：
-  - 待发图片条 **最左起排、一行、超宽横向滚动**（老样式是 `flex-wrap` + 居中的文件名条，
-    图片一多就换行把输入卡顶高）；
-  - 每张是 28px 缩略图（本身是 `<button>`，Tab 可达、`aria-label="查看图片 <文件名>"`）；
-  - **悬停预览跟随光标**（`features/common/ImageHoverPreview.tsx`）：`position: fixed` + portal，
-    长边按原图宽高比夹在 128–200px（用户口径两轮：先"放大一点点但是不要太多"，
-    实测 96–140 偏小后再提到 128–200；上限压在视口高度一半以内，免得在底部弹出半屏），
-    贴在光标右上、四个方向都做翻转与夹取，`pointer-events: none`（否则预览盖住光标会抖动）。
-    ⚠️ **第一版是 CSS `::after` + `background-image`，用户反馈"没生效"**，三个原因各自都致命：
-    ① 没有边框/底色 → 透明 PNG 或深色内容在深色界面上就是一片空白（看起来像没触发）；
-    ② 伪元素只能贴宿主，**跟随不了鼠标**；
-    ③ 待发图片条是 `overflow-x: auto` 的滚动容器、且位于屏幕最底部 → 往上长一点就被裁。
-    结论：**"跟着鼠标/贴着内容"的预览必须是真的元素 + `fixed`**，别用伪元素凑；
-  - **点开看大图**走 `features/common/ImageLightbox.tsx`：portal 到 `document.body` 的
-    覆盖层（转录行有自己的层叠上下文与 `overflow`，留在行内会被裁掉），`Esc` / 点背景关闭；
-  - 转录里的图片**同样**点开看大图（老实现是 `window.open(src)` —— 在 Tauri 里那是
-    "交给系统浏览器"，而 blob/asset URL 出了这个进程就失效，用户看到一张打不开的图）；
-  - ⚠️ 灯箱的 `Esc` **必须 `stopPropagation`**：会话里 `Esc` 是"中断这一轮"，
-    看大图时按 `Esc` 绝不能顺手把 agent 停了（单测钉着）；
-  - **打开期间冻结页面**（2026-10-15 用户："点开预览之后，有可能拖动选中底下的字"）：
-    `lockPage()` 把 `user-select: none` 挂到**根元素**并锁 `body` 滚动 ——
-    `user-select` 是跨元素的，在浮层上按下、拖出浮层，选区会继续长到下面的转录里，
-    只给浮层自己设 `none` 挡不住。灯箱与悬停预览共用它，所以是**引用计数**：
-    两个同时开着时，最后一个关掉才恢复（用"给 body 打个标记"那种写法会在第一个解锁时
-    就把标记删掉，后面的解锁全成空操作，页面永久停在"选不中字"——单测钉着这条）；
-  - `fileToPendingImage` 在 `File.prototype.arrayBuffer` 缺失时退回 `FileReader`
-    （老 WebView 与 jsdom 上它就是 undefined）；
-- 流式中输入：输入区常开；**手势表与等待队列见 §7.3**（2026-10-15 重做 —— 老实现的
-  "流式中 `⏎` 什么也不发生 + 队列只有一行灰字"就是用户截图报的那个问题）。
+布局：输入卡上方依次是 `TodoPanel` 与 `QueueDock`（同一 dock 槽，§2.1.4/§7.3）；卡内顶部是拖拽把手、textarea、斜杠补全；工具行左侧 `+`（只插入 `/` 触发补全；**没有 `@` 按钮，也没有 @ 提及补全**；默认占位文案中的「@ 文件或对话」尚未对应实现）+ 权限胶囊 `PermissionPicker`；右侧模型/思考胶囊 `ModelPicker` + 主键；卡下方 dock 是 `SessionStatusLine` + `ContextMeter`。
 
-### 7.3 等待队列（QueueDock，2026-10-15 参照 DSH 重做）
+- **自动增高**：按 `scrollHeight` 量真实内容高度（长段落折行也算），最少 36px（1 行）、**最多 8 行**（`COMPOSER_INPUT_AUTO_MAX_H = 8×24 + 4 = 196px`），超过才出滚动条；输入卡/工具行/dock 的宽度与转录正文列同宽：`--pg-composer-max-w` 引用 `--pg-transcript-content-w`（920px），横向留白也一致（`24px + 预览滚动条让位 44px`）；`SessionWorkspace` 把 `data-rail-side` 挂在 `.pg-workspace` 上，转录与输入卡共用同一个 `--pg-rail-clearance`，开/关滚动条时同步收放。
+- **高度拖拽**：输入卡**顶边**是一条 8px 命中区（`role="separator"`、`tabIndex=0`、`aria-orientation`），向上拖变大、向下拖变小，双击恢复自动；上下限 36 / 336px，与 CSS `min-height`/`max-height` 同值；`lib/composerSize.ts` 是唯一算术出口（`autoComposerInputHeight` / `clampComposerInputHeight` / `resizeComposerInputHeight`）；键盘 `↑`/`↓` 每次 ±16px；指针捕获后移出把手/卡片仍继续跟随；面板宽度变化时按新换行重算高度（只认宽度变化，避免自触发）。
+- **手动高度是下限**：`max(手动高度, 自动高度)`，内容超过手动高度时仍自动长到最多 8 行；内容缩回后回到手动高度；双击把手回到纯自动档。
+- **手势**：`Enter` 空闲发送 / 流式中入队（`followUp`）；`Shift+Enter` 换行；`Cmd/Ctrl+Enter` 流式中立刻插话（`steer`）；`Cmd/Ctrl+Shift+Enter` 流式中显式追加（`followUp`）；空草稿 + 流式中 + 队列非空时 `Cmd/Ctrl+Enter` = 把队列全部插话（`steerAll`，按 FIFO 逐条下发）；`Esc` 只 `abort` 不动队列，斜杠列表展开时先关列表；输入法合成期一律不触发发送/补全（`lib/keyboardComposition.ts`，`isComposing` 单独用不够，macOS 确认候选的 keydown 在 `compositionend` 后到达）。投递语义与"发送后是否回底"都在 `await` 之前按当前状态定下。
+- **主键三态**（`data-send-mode`）：停止（`streaming` 且草稿为空；圆形实心方块；永远可点；点 `pi_abort`，队列不动）/ 入队（`streaming` + 有草稿；`followUp`）/ 发送（空闲；空草稿 `disabled`）。`aria-label` 与 `title` 按同一判据写（`停止` / `排队发送` / `发送`）；"还在跑"由 `agent_start → agent_settled` 划定，工具执行期间同样是停止态；没有「转向 / 追加」两粒按钮。
+- **权限选择器**（`PermissionPicker`，工具行左侧）：三档（仅可查看 / 工作区内修改 / 完全权限）的名称、工具清单、是否有路径守卫全部来自后端 `permission_modes`，前端不硬编码；切换调 `pi_set_permission_mode`，成功后胶囊选中态即刻反馈（不弹全局 toast），失败 `toast.error`；运行期即时生效，唯一例外是从限制档升「完全权限」且配置了 MCP 时后端重启 worker（细节 03 §2.3、17 §1.2–1.4）。选项的说明来自 `describe`，选择器 footer 不写切档说明。
+- **模型/思考选择器**（`ModelPicker`，工具行右侧）：模型来自 `pi_get_available_models` 按 provider 分组；thinking 档来自 `pi_get_available_thinking_levels`（由当前模型决定，不支持推理的模型只给 `off`；切模型后重新拉）；`Cmd+L` 发 `open-model-picker` 信号展开模型菜单，`Cmd+E` 循环 thinking。
+- **斜杠命令**：`/` 触发补全（`get_commands` 的扩展/prompt/skill + Piggy 内建命令表混排，来源标扩展/prompt/skill/内建/pi 内建）。pi 的 `get_commands` 不返回 pi 自己的 24 条内建命令，`lib/slashCommands.ts` 补齐"Piggy 真做得到"的部分（`/compact`、`/new`、`/model`、`/help` 等，动作走已有路径），pi 有、Piggy 暂无入口的（`/fork` `/clone` `/reload` 等）仍可见并说明原因，绝不静默。选中内建且无须参数 → 立即执行；需要参数/暂无入口/pi 命令 → 插入 `/name `。提交时先按 `isKnownSlashCommand` 拦一道并 `dispatchSlashInput`（只拦认得的，避免误吞 `/` 开头的路径）；流式中内建指令仍可用。补全列表**全部渲染进 DOM**（上限 `MAX_SLASH_ITEMS = 200`），容器 `max-height: 260px; overflow-y: auto`，不在数据层用 `slice(0,8)` 硬截断；`↑`/`↓` 环绕移动并自动滚进视野、`Enter`/`Tab` 应用、`Esc` 关闭、悬停即选中；`pi_get_commands` 异步到达后按当前输入重算。
+- **图片**：粘贴/拖拽/文件选择 → `PendingImage`（base64，无 `data:` 前缀；最多 6 张；`fileToPendingImage` 在 `File.prototype.arrayBuffer` 缺失时退回 `FileReader`）→ `prompt.images`。待发图片条**最左起排、一行、超宽横向滚动**（不换行把卡顶高）；每张 28px 缩略图（`<button>`、Tab 可达、`aria-label="查看图片 <文件名>"`）。**悬停预览**（`ImageHoverPreview`）：`fixed + portal`，长边按原图比例夹在 128–200px、上限在视口高度一半内，跟随光标右上、四向翻转与夹取，`pointer-events: none`（否则盖住光标会抖）；必须用真实元素而不是伪元素（伪元素跟随不了鼠标，且会被底部滚动容器裁掉）。**点开大图**走 `ImageLightbox`（portal 到 `document.body`；`Esc` 只关图且 `stopPropagation`，不能顺手中断本轮）；转录里的图片同样走灯箱。打开灯箱/预览时 `lockPage()` 冻结页面：根元素 `user-select: none`（选区跨元素，只给浮层设挡不住拖到转录）+ 锁 `body` 滚动；用**引用计数**，灯箱与悬停预览同时开着时最后一个关掉才恢复。`pendingImage` 与队列行也携带图片，取回/放回不丢。
+- **发送之后的滚动**：判据在 `Composer.send()` 里按发送前状态定一次——`空闲 + 队列（含暂存）为空` = 这一条会起一轮，发完 `emit('transcript-follow-tail')`，`Transcript` 收到后 `returnToBottom()`（读者滚上去看历史也会被带回来）；流式中/队列里已有行的只是入队，内容没变，不拽读者。判据必须在 `await` 之前算（等 IPC 回来再读状态，中间的 `agent_start` 会把"起一轮"判成"入队"）。
+- **占位文案**按优先级：① 空草稿 + 队列非空 + 运行中 → `⌘/Ctrl+Enter 插话发送全部排队消息`（有暂停项时带条数）；② 运行中 → 说明回车入队 / ⌘回车插话 / Esc 中断；③ 空闲 → 默认文案。
+- 守卫：`composer-resize.test.tsx`、`composer-slash.test.tsx`、`composer-primary-button.test.tsx`、`image-preview.test.tsx`、`keyboard-composition.test.ts`；`ui:startup` 的斜杠补全滚动段与标题行几何段。
 
-对齐 DSH `QueueDock`（04 §7.2 的输入区演进），但**形态被 pi 的能力边界决定**（02 §7.2b 是硬事实表）：
-pi 的队列是两个 `string[]`，**没有 id、没有图片、没有任何按条操作**，唯一的内容读取口
-`clear_queue` 还是破坏性的。所以这里的分工是：
+### 7.3 等待队列（QueueDock）
+
+对齐 DSH `QueueDock`，但形态由 pi 的能力边界决定：pi 的队列是两个 `string[]`（`_steeringMessages` / `_followUpMessages`），**没有 id、没有图片、没有任何按条操作**，唯一内容读取口 `clear_queue` 还是破坏性的。因此分工是：
 
 ```
 pi 的队列（权威：投递时机、顺序、FIFO）
@@ -1373,120 +744,56 @@ Piggy 的影子 stores/queue.ts（补 pi 给不了的：稳定 id / 图片 / 归
 QueueDock（输入卡正上方；特征钩子 data-queue-dock）
 ```
 
-**手势（流式中）**——对齐 DSH `submission-policy`（默认 `busyEnter='queue'`）：
+**流式手势**（对齐 DSH `submission-policy`，默认 `busyEnter='queue'`）：
 
 | 手势 | 行为 | 备注 |
 |---|---|---|
-| `⏎` | **入队**（`streamingBehavior:'followUp'`） | 老实现是"按了没反应"，最容易被当成 bug |
-| `⌘/Ctrl+⏎` | 立刻插话（`'steer'`） | 下一个步进边界进当前回合 |
-| `⌘⇧⏎` | 显式追加（`'followUp'`） | 与 `⏎` 同义，保留是因为 07 键位表已登记 |
-| 空草稿 `⌘/Ctrl+⏎` | **全部插话**（按 FIFO 逐条下发） | DSH 的 `steerQueue`；只在这个窗口给提示 |
-| `Esc` | 只 `abort`，**不动队列** | 取回与中断解绑（见下）；工具行**不放**「转向/追加」按钮 |
+| `⏎` | **入队**（`streamingBehavior: 'followUp'`） | 空闲时直发 |
+| `⌘/Ctrl+⏎` | 立刻插话（`'steer'`） | 下一个步进边界进当前回合；空闲时发送 |
+| `⌘/Ctrl+⇧⏎` | 显式追加（`'followUp'`） | 与 `⏎` 同义，保留为显式手势（07 键位表） |
+| 空草稿 `⌘/Ctrl+⏎` | **全部插话**（按 FIFO 逐条下发） | DSH 的 `steerQueue`；只在空草稿且队列非空时 |
+| `Esc` | 只 `abort`，**不动队列** | 取回与中断解绑；工具行不放「转向/追加」按钮 |
 
-空闲时 `⏎`/`⌘⏎` 都是直发（不带 `streamingBehavior`）；`streamingBehavior` 只在流式中发出去。
+空闲时 `⏎`/`⌘⏎` 都是直发（不带 `streamingBehavior`）；`streamingBehavior` 只在流式中发出。
 
-**发送之后的滚动**（2026-10-17 用户："队列里没有信息的话……回车发送之后，要滚动到最底下；
-如果队列里有，就不用回滚"）：判据在 `Composer.send()` 里**按发送前的状态**定一次 ——
-`空闲 + 队列（含暂存）为空` = 这一条会**起一轮**，新用户消息马上出现在转录末尾，
-所以发完 `emit('transcript-follow-tail')`，`Transcript` 收到后 `returnToBottom()`
-（读者滚上去看历史也会被带回来）；流式中 / 队列里已有行的，这条只是入队，
-转录内容没变，**不拽读者**。判据必须在 `await` 之前算：等 IPC 回来再读状态，
-中间那次 `agent_start` 会把"起一轮"判成"入队"。
-
-输入框占位文案按优先级切换：空草稿+有队列 → `Cmd/Ctrl+Enter 插话发送全部排队消息`（暂停时带上条数）；
-流式中 → 说明 `回车入队 / ⌘回车插话 / Esc 中断`；空闲 → 默认文案。
-
-**取回模型（"取回 = 整条尾巴一起取回"）**——这是 `clear_queue` 的破坏性读逼出来的唯一诚实形态：
+**取回模型**（`clear_queue` 是整清，这是唯一诚实的形态）：
 
 | 动作 | 行为 |
 |---|---|
-| 行内「编辑」/「取回」 | `clear_queue` 把**这一条及其后面所有条目**取出，**缓存在本地（暂停态）**，pi 的队列相应清空；暂停行在原地保留、带「已暂停」徽标 |
-| 「继续发送」 | 按**原序**逐条重新下发（`followUp`），一条一条确认，中途失败就停在那里（已下发的不重发） |
+| 行内「编辑」/「取回」 | `clear_queue` 把**这一条及其后面所有条目**取出，缓存在本地（暂停态），pi 队列相应清空；暂停行原地保留、带「已暂停」徽标；确认条写明还带走几条 |
+| 「继续发送」 | 按原序逐条重新下发（`followUp`），逐条确认；中途失败停在那里（已下发的不重发） |
 | 「删除」（暂停行） | 只从暂存里去掉，不再下发 |
-| 「插话」（队列中的行） | `clear_queue` → 把这一条从暂存里摘出来 → 尾巴按原序放回 → 这一条按 `'steer'` 发**一次**；**不能**直接再发一条 steer |
-| 行内「编辑」 | 保存后**自动放回**（一次回车到底）；`Esc` 取消则原样放回 |
-| 「清空」/ 取回 / 清空前的破坏性动作 | 走**行内二次确认条**（chat 子树禁 antd，不能用 `Modal.confirm`） |
+| 「插话」（队列中的行） | `clear_queue` → 把这一条从暂存摘出 → 尾巴按原序放回 → 这一条按 `'steer'` 发**一次**；不能直接再发一条 steer |
+| 行内「编辑」 | 取回该条及尾巴 → 保存后自动按原序放回（Enter 到底）；`Esc` 取消则原样放回 |
+| 「清空」/ 取回等破坏性动作 | 走**行内二次确认条**（chat 子树禁 antd，不能用 `Modal.confirm`），确认条写明代价 |
 
-为什么不能像 DSH 那样"按 MessageId 原地改"：pi 没有那条路。取回带走尾巴时会在确认条里
-**写明还带走了几条**，不让用户以为只是取回一条。
+**事务口径**：
 
-⚠️ **行内「插话」必须走"清空 → 摘下 → 尾巴放回 → 单发 steer"这条事务**（2026-12-10
-用户报"插话发送后会变成 2 条"）：直接 `enqueue(...,'steer')` 只是往 steering 队列再加一份，
-原 followUp 还在 pi 里，下一次对账又把它当新行造出来 —— 同一句话发两遍、界面上两行。
-现在 `stores/queue.ts::steer` 复用 `take` 的整清/重放路径，只把目标那条按 steer 发一次；
-transaction 期间 `reconcile` 对快照一律不认（否则"尾巴放回"的那一帧会被误判成外来行）。
-已经在 steering 队列里的行不再提供插话按钮（再多发一次就是第二次投递）。
+- `take` 清完立刻把**保留的前缀**按原序重新下发（同内容、同位置，用户看不到变化），`putBack` 靠 `alreadySent` 注册表跳过它们，不重复投递；`clear_queue` 返回值里没有的行（清空前已被 pi 吃掉）不重建，只提示"有 N 条已经开始发送"。
+- `steer` 必须走"清空 → 摘下 → 尾巴放回 → 单发 steer"这条事务；直接把目标再 `enqueue(...,'steer')` 会留下原 followUp，下一轮对账又造出第二行（"插话变 2 条"）。事务期间（`taking`）`reconcile` 不接受 `queue_update`，结束时用 `clear_queue` 的返回值重建影子；已在 steering 队列里的行不再给插话按钮。
+- **对账**：`queue_update` 是快照，"从快照消失"可能是被消费（已进转录）或被我们取回；用 `consumed` 记忆（`tabEvents` 把落地的用户消息文本一起交给对账）避免把已消费行重造成外来行；`agent_settled` 把 steering 行降级、清掉已消费的 steering。
+- **三个边界**：① 外来行（插件 `pi.sendMessage({deliverAs})` 注入）不在 `queue_update` 里但会被 `clear_queue` 一起清，影子里标「插件」并给说明；② 取回窗口内、`clear_queue` 之前已进 pi 内部队列的消息拿不回来，对账对不上的行不重建，只提示"有 N 条已经开始发送"；③ 队列**不落盘**（pi 与 DSH 都不落盘），应用退出即丢。
+- **暂停期间新入队**：不往 pi 里塞，直接进暂存堆（顺序仍是用户看到的顺序），避免破坏"按原序放回"。
+- 实现：`stores/queue.ts`（影子 + 取回/放回/steer 事务）、`features/chat/QueueDock.tsx`（行/折叠头/确认条）、`lib/tabEvents.ts`（`queue_update` 对账、用户消息落地摘行、`agent_settled` 降级）。守卫：`queue-dock.test.tsx`、`composer-primary-button.test.tsx`（当前没有队列的真浏览器门禁段）。
 
-⚠️ **`clear_queue` 是整清，所以"保留的前缀"必须当场按原序重新下发**（2026-10-15 用户实报
-「编辑打勾确认之后，等待区另外一个也没了」）：取回第 N 条时，前 N−1 条虽然界面上留着，
-但在 pi 那边已经被 `clear_queue` 一起清掉了。只在"继续发送"时才重发它们，中间任何一次
-对账都会把前缀判成不再存在（要么删掉、要么当成外来行重造）。现在 `take` 清完立刻把前缀
-逐条重发（同内容、同位置，用户看不到变化），`putBack` 靠 `alreadySent` 注册表跳过它们，
-不重复投递。代价：那种"清空的瞬间正好被 pi 消费掉"的极小窗口里，前缀可能重复一次 ——
-文本协议下无法完全消除，如实记在这里。
-
-**工具行里没有「转向 / 追加」按钮**（2026-10-15 用户："这个转向/追加的按钮是不要的"）：
-投递语义已经由手势表唯一决定，再摆两粒按钮等于把同一件事说三遍，而且它们在流式中
-突然出现、结束时突然消失（用户截图里"编辑完突然冒出两个按钮"就是这一下）。
-发送键仍在，`title` 随状态说明按下去会发生什么。
-
-**主键（圆形那一粒）三态**——对齐 DSH `InputBar` 的 `primaryStops`（`InputBar.tsx:303`）：
-
-| 态 | 判定 | 点下去 | 特征钩子 |
-|---|---|---|---|
-| **停止** | **这一轮还在跑**且草稿为空 | `pi_abort`：只中断这一轮，**队列一条不动** | `data-send-mode="stop"`，实心圆角方块 |
-| **入队** | 还在跑 + 有草稿 | `pi_prompt{streamingBehavior:'followUp'}`（与 `⏎` 同一条路） | `data-send-mode="queue"`，箭头 |
-| **发送** | 空闲 | 普通 `prompt`（不带 `streamingBehavior`） | `data-send-mode="send"`，箭头；空草稿时 `disabled` |
-
-"还在跑"不是"正在出字"：`streaming` 由 `agent_start` → `agent_settled` 划定，所以**工具执行
-期间同样是停止态** —— 长命令跑到一半正是最想按停止的时候。停止态下按钮**永远可点**
-（正在跑就一定有东西可停）。
-
-`aria-label` 按同一份判据分三档（`停止` / `排队发送` / `发送`，与 DSH 的 `primaryLabel`
-三档对齐）：读屏听到的动作必须与"按下去真的会发生什么"一致。
-
-⚠️ 这里踩过一次坑，规矩记在 docs/15 规矩 152：删「转向 / 追加」时**把中断那粒圆钮一起删了**，
-只剩 `Esc`。于是流式中草稿一空，主键落进 `disabled`（草稿为空）那一支 —— 而
-`data-send-mode` 仍写着 `'stop'`、`onClick` 调的却是空草稿直接 `return` 的 `submit()`：
-**一个按下去什么都不发生的假停止键**（2026-10-16 用户实报："发送出去之后，不是停止键
-而是置灰的发送键"）。属性、`disabled`、`title`、`aria-label` 必须描述同一个动作。
-
-**对账（影子怎么跟上 pi）**：`queue_update` 是快照，但"从快照里消失"有两种意思 ——
-①被消费（消息已进转录）、②被我们 `clear_queue` 取回。二者分不开就会出现两类事故
-（都在单测里钉着）：
-
-- **已消费的行被重造**：消息已经进转录了，下一次对账又给它造一条"外来行"。修法是
-  `consumed` 记忆（`lib/tabEvents.ts` 把落地的用户消息文本一起交给对账）；
-- **取回事务被 pi 自己的空快照打断**：`clear_queue` 一回来，pi 那次"空快照"的 `queue_update`
-  也到，正好把要保住的行抹光。修法是事务期间不收对账（`taking`），事务结束时用
-  `clear_queue` 的返回值把影子重建到位。
-
-**三个必须让用户知道的边界**（都写进了 UI 或注释，不许静默）：
-
-1. **外来行**（插件 `pi.sendMessage({deliverAs})` 注入的）在 `queue_update` 里看不见，
-   但 `clear_queue` 会连它们一起清 —— 影子里标「插件」徽标并给一行说明；
-2. 取回窗口内、`clear_queue` 之前就已进 pi 内部队列的消息拿不回来：对账对不上的行**不重建**
-   （重建=重复发），只弹一句"有 N 条已经开始发送"；
-3. 队列**不落盘**（pi 与 DSH 都不落盘）：应用退出即丢，本轮不引入持久化。
-
-**暂停期间不再接受新入队**：pi 的队列只有 FIFO + 只能整清，中途插进来的新消息没法保证
-"按原序放回"，所以暂停态下 `send` 直接进暂存堆（顺序仍然是用户看到的顺序）。
-
-实现：`stores/queue.ts`（影子 + 取回/放回事务）、`features/chat/QueueDock.tsx`（行/折叠头/
-确认条）、`lib/tabEvents.ts`（三条接线：`queue_update` 对账、用户消息落地摘行、`agent_settled`
-把 steering 行降级）。门禁：`src/test/queue-dock.test.tsx` 27 条。
+界面：折叠头显示 `N 条排队消息`（有暂存时追加 `· M 条已暂停`），>1 行才折叠；头部在暂存非空时给「继续发送」，每行显示文本/图片缩略图与动作（编辑、取回、插话；已暂停行给编辑/删除）；`foreign` 行带「插件」标记，暂停行带「已暂停」徽标；空队列整个隐藏。`QueueDock` 与 `TodoPanel` 同用输入卡宽度与圆角，底部与输入卡相接（`margin-bottom: -6px`）。
 
 ## 8. 可访问性与国际化
 
-- 全部交互可达键盘（07）；焦点环可见；`aria-live=polite` 用于流式状态摘要（非逐 token）；
-- 文案 i18n：`zh-CN` 为源语言，`en-US` 次之；语言包懒加载（非阻塞首屏）。
+- **键盘可达**：全部交互有键盘路径（07）；焦点环可见（`:focus-visible`）；`ContextMenu`、`QuestionCard`、队列行编辑、`BashPanel`、Fleet lane 输入框、图片缩略图与灯箱都支持 Enter/Esc/Tab；灯箱 `Esc` 的 `stopPropagation` 与队列确认条的行内形式是两条硬约束。
+- **读屏**：`aria-live="polite"` 用于流式状态摘要（`RunningStatus` 只播「运行中」，每秒数字不进无障碍树）；重试提示行用 `role="status"`；插件任务面板 `role="status" aria-live="polite"`；非逐 token 播报。`EmptyEditor` 的快捷键表、设置页按钮、`ContextMenu` 与 `QuestionCard` 的展开/选中态都有 `aria-*`。
+- **命令面板与快捷键**：`Cmd+K` 命令面板、`Cmd+/` 快捷键速查/改绑（冲突拒绝、localStorage 覆盖）；keymap 与输入法合成守卫见 §2 与 07。命令面板/HelpOverlay 是 `"use no memo"` 的显式例子（§3.3）。
+- **i18n**：轻量词典 `lib/i18n.ts`（`zh-CN` 默认 + `en-US`，两套键集合一致；非懒加载）；`t(key)` 缺 key 回落 `zh-CN` 再回 key 本身，`tf` 处理 `{n}` 变量；`setLang` 持久化 `localStorage('pg.lang')` 并广播 `lang-changed`。当前接入范围是 welcome 空态、Fleet、CodeBlock 与打开方式相关组件；设置、命令面板、侧栏等仍为中文硬编码，没有语言切换 UI；会话内容永远是模型原文，不翻译。守卫：`i18n.test.ts`。
 
 ## 9. 前端性能红线（评审清单）
 
-1. 消息子树无 antd、无未虚拟化的长列表；
-2. 任何 `pi:frame` 处理路径无 React setState；
-3. 动画只允许 `transform`/`opacity`；禁止 layout 属性动画与大面积 `backdrop-filter`；
-4. Markdown 只在转正时解析一次；禁止对流式文本跑完整 parser；
-5. 图片一律走 `fs_image_data`（Rust 闸门 + 魔数），前端只把结果转 Blob URL；禁止把 base64/data URI 直接塞进 DOM 或 React 状态；
-6. 新全局监听必须有卸载清理（lint 强制）；
-违反任一条 = PR 阻断（08 §4 质量门）。
+1. 消息子树无 antd、无未虚拟化的长列表；转录必须虚拟化，轨迹长列表用 `content-visibility: auto` 控制绘制；
+2. 任何 `pi:frame` 处理路径无 React setState/useState/useReducer（eslint 按文件路径禁止），帧只写 `messagesStore` 的流式槽位；
+3. 动画只允许 `transform`/`opacity`；禁止 layout 属性动画与大面积 `backdrop-filter`；Modal/Drawer mask blur 关闭；不用 antd `Splitter`；
+4. Markdown 流式走增量解析（冻结前缀 + 只重解析尾部 1–2 块），转正时才整段解析一次；禁止每帧对流式全文跑完整 parser；
+5. 历史/协议图片走 `fs_image_data`（Rust 闸门 + 魔数）或内联 base64 → Blob URL，**不得把 `data:`/base64 直接作为 `src` 写进 DOM**；大载荷不进 React 展示状态。待发图片按 `prompt.images` 线上形状短暂保留 base64（最多 6 张，见 §7），不使用 asset 协议；
+6. `dangerouslySetInnerHTML` 仅允许 `CodeBlock` 的 Shiki 输出（转义后的高亮 HTML）；Markdown 管线不产生 HTML 字符串；原始 HTML 只当文本；
+7. 禁止 `setInterval`（lint 强制，含裸调用与 `window.`）；新全局监听必须有卸载清理；尺寸观察走共享 `watchSize`/内容层专用观察者，不观察由自身回调决定大小的元素；
+8. 折叠/分页不改行数组身份；`ids` 稳定是虚拟化、刻度梯、阅读锚点与 React 不重挂的共同前提；
+9. 新 IPC 命令必须同步 mock 与 `TAB_SCOPED`，`ipc-names.test.ts` / `ipc-mock-coverage.test.ts` 静态核对（mock 不得比真实后端宽松）；
+10. 性能红线由 `pnpm lint`、`pnpm test`、`perf:lite`/`perf`（S1/S3 预算断言）与真浏览器 `ui:startup` / `ui:debug --strict` 共同把关；违反任一条 = PR 阻断（08 §4 质量门）。

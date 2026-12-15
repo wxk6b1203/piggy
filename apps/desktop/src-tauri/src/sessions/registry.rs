@@ -34,7 +34,7 @@ pub struct Tab {
     /// 本标签页**当前**的权限档位（用户选择）。
     ///
     /// 2026-11-07 起运行期可切：`permission` 立即变，worker 不必重启；
-    /// 守卫读 `~/.piggy/permission/<tab>.json` 收窄工具集（docs/17 §2.1）。
+    /// 守卫读 `~/.piggy/permission/<tab>.json` 收窄工具集（docs/17 §1）。
     pub permission: PermissionMode,
     /// 这台 worker **spawn 时**的档位（决定它有没有带 `--no-mcp`）。
     ///
@@ -551,7 +551,7 @@ pub async fn create_tab_unlocked(
 ///
 /// 抽出来是为了让命令层能在锁内只做微秒级的事 —— 停进程要 `abort`（最多 2s）+
 /// `taskkill`，复活要握手（40s 预算），两件都不能在锁里做。
-/// 切档计划（docs/17 §2.1）：能就地生效，还是必须带同一份会话文件重启 worker。
+/// 切档计划（docs/17 §1）：能就地生效，还是必须带同一份会话文件重启 worker。
 enum PermissionChange {
     /// 写运行期档位文件即可，worker 不动。
     Runtime,
@@ -563,7 +563,7 @@ enum PermissionChange {
     },
 }
 
-/// 只有一种情形必须换进程（docs/17 §2.1）：
+/// 只有一种情形必须换进程（docs/17 §1）：
 /// 目标是完全权限、当前 worker 是限制档 spawn 的（带过 `--no-mcp`），且本机配了 MCP。
 /// 其它所有切换都能靠守卫的 `setActiveTools()` 就地生效。
 ///
@@ -594,7 +594,7 @@ fn plan_set_permission(reg: &mut Registry, tab_id: &str, mode: PermissionMode) -
     })
 }
 
-/// 切换权限档位（docs/17 §2.1）。
+/// 切换权限档位（docs/17 §1）。
 ///
 /// 两条路径：
 /// - **就地生效**：写 `~/.piggy/permission/<tab>.json`，守卫在下一轮 `before_agent_start`
