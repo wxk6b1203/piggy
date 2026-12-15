@@ -551,7 +551,7 @@ const TAB_SCOPED = new Set([
   'pi_get_tree',
   'pi_get_fork_messages',
   'pi_fork',
-  'pi_clone_session',
+  'pi_clone',
   'pi_set_model',
   'pi_set_thinking_level',
   'pi_get_available_models',
@@ -628,7 +628,7 @@ const mockSessionNames = new Map<string, string>();
 
 /** 与 Rust `legal::THIRD_PARTY` 对应的那份清单（两侧都与 THIRD_PARTY_NOTICES.md 对拍）。 */
 export const mockThirdParty = [
-  { name: 'pi', license: 'MIT', holder: 'Copyright (c) 2025 Mario Zechner', usage: '驱动会话的编码代理；full SKU 随安装包分发' },
+  { name: 'pi', license: 'MIT', holder: 'Copyright (c) 2026 Earendil Inc.', usage: '驱动会话的编码代理；full SKU 随安装包分发' },
   { name: 'DeepSeek Harness', license: 'MIT', holder: 'Copyright (c) 2026 DeepSeek', usage: '设计 token 数值与交互规格的参照' },
   { name: '@vscode/codicons', license: 'CC-BY-4.0（图标字形）/ MIT（构建代码）', holder: 'Microsoft Corporation', usage: 'UI 图标字体' },
   { name: 'seti-ui', license: 'MIT', holder: 'Copyright (c) 2014 Jesse Weed', usage: '文件类型图标（WOFF 字体）' },
@@ -972,7 +972,7 @@ export const MOCK_CONTEXT_PERCENT = (MOCK_CONTEXT_TOKENS / MOCK_CONTEXT_WINDOW) 
  * `command perf_config_save missing required key maxWorkers`。那条路在浏览器门禁里
  * **一次都没报过**，因为 mock 对缺参是宽容的（`Number(a.maxWorkers ?? appCfg.…)`），
  * 于是"前端忘了带必填字段"这件事只有真机才看得见 —— 又一条"mock 比真机宽松"
- * （docs/14 §6 记过这一类结构性风险）。
+ * （docs/14 §4 记过这一类结构性风险）。
  *
  * 维护：Rust 侧把某个参数从 `Option<T>` 改成裸 `T` 时，这里要同步加进来。
  * 判据：**mock 的宽容度必须 ≤ 真机** —— 宽松的 mock 会把真机的报错藏起来。
@@ -1258,7 +1258,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
     state.thinkingLevel = order[(i + 1) % order.length] ?? 'medium';
     return { level: state.thinkingLevel };
   },
-  /* 命令条数与真机同量级：真 pi + pi-subagents + pi-web-access 实测 **54 条**（docs/18 §4 那次核对）。
+  /* 命令条数与真机同量级：真 pi + pi-subagents + pi-web-access 实测 **54 条**（真机实测）。
    * 只给 3 条会让"补全列表能不能滚"这类问题在 mock 里直接消失——mock 撒谎比 mock 缺失更危险。 */
   pi_get_commands: () => ({
     commands: [
@@ -1297,7 +1297,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
     ].map((m) => (mockSessionNames.has(m.path) ? { ...m, name: mockSessionNames.get(m.path)! } : m)),
   /* ── 下面这几条是「前端真的会调、mock 从前没有」的补齐（由
      `ipc-mock-coverage.test.ts` 扫出来的）：兜底分支静默返回 `{}` 时，界面表现是
-     "点了没反应"而门禁全绿 —— 与 docs/14 §6 记的那类风险同源。 ── */
+     "点了没反应"而门禁全绿 —— 与 docs/14 §4 记的那类风险同源。 ── */
 
   /** 外部链接：真机交系统浏览器（Rust 侧再校验 scheme）。mock 记一笔并成功。 */
   open_external_url: (a) => {
@@ -2392,7 +2392,7 @@ export async function mockInvoke<T>(name: string, args?: Record<string, unknown>
   if (!h) {
     /* ⚠️ 静默返回 `{}` 是**危险**的：浏览器门禁跑在 mock 上，真机路径一旦调到一个
        没实现（或拼错）的命令，界面上只会"什么都没发生"，而门禁全绿 ——
-       docs/14 §6 记过这一类"mock 比真机宽松"的结构性风险。
+       docs/14 §4 记过这一类"mock 比真机宽松"的结构性风险。
        现在：① 明确 warn（门禁会把它收集起来）；② `ipc-mock-coverage.test.ts`
        静态对账"前端调用的每个命令都有 handler 或落在显式白名单里"。
        返回值仍是 `{}`：有些命令（`webview_log`、`pty_*`）的调用方不读返回值，

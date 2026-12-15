@@ -59,7 +59,7 @@ pub const THIRD_PARTY: &[ThirdParty] = &[
     ThirdParty {
         name: "pi",
         license: "MIT",
-        holder: "Copyright (c) 2025 Mario Zechner",
+        holder: "Copyright (c) 2026 Earendil Inc.",
         usage: "驱动会话的编码代理；full SKU 会把 standalone 随安装包分发",
     },
     ThirdParty {

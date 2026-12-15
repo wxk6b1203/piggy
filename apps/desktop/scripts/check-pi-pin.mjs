@@ -114,8 +114,10 @@ if (bad > 0) {
       '  2. node apps/desktop/scripts/gen-plugin-builtins.mjs <pi 源码根>\n' +
       '  3. 改 fetch-pi-standalone.mjs 的默认 --version、ci.yml 的 @版本、\n' +
       '     packages/piggy-bridge/package.json 的 devDependency、THIRD_PARTY_NOTICES.md\n' +
-      '  4. cargo test --features contract --test contract（真实 pi，C1–C15）\n' +
-      '  5. node apps/desktop/scripts/check-pi-pin.mjs --installed',
+      '  4. 重取 pi 的 LICENSE 到 resources/pi-LICENSE.txt 并同步版权人\n' +
+      '     （THIRD_PARTY_NOTICES.md / legal.rs / license.test.ts / mockBackend）\n' +
+      '  5. cargo test --features contract --test contract（真实 pi，C1–C15）\n' +
+      '  6. node apps/desktop/scripts/check-pi-pin.mjs --installed',
   );
   process.exit(1);
 }

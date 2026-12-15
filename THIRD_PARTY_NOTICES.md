@@ -17,13 +17,13 @@ Piggy 自身的许可是 **GPL-3.0-or-later**（见 [LICENSE](LICENSE) 与 READM
   - **full SKU**：`apps/desktop/scripts/fetch-pi-standalone.mjs` 从 pi 的 GitHub Release
     下载对应平台的完整分发包，解包到 `src-tauri/resources/pi/`，由 `tauri.full.conf.json`
     的 `bundle.resources` **随安装包一起分发**（版本见该脚本的 `--version`，当前 1.10.0）。
-- **许可**：MIT，`Copyright (c) 2025 Mario Zechner`
+- **许可**：MIT，`Copyright (c) 2026 Earendil Inc.`
 
 ### 署名（MIT 履行）
 
 pi 的许可全文以 `apps/desktop/src-tauri/resources/pi-LICENSE.txt` **随安装包分发**
 （两个 SKU 的 `bundle.resources` 都已登记该文件）。该文件的第一段是 Piggy 自己加的说明，
-**正文与上游 `LICENSE` 逐字节一致**（sha256 `0457f5bc…`；改上游版本时要同步重取）。
+**正文与上游 `LICENSE` 逐字节一致**（sha256 `4780a6e9…`；改上游版本时要同步重取并更新持有者与哈希）。
 
 > 为什么不能指望 pi 的 release 资产里自带许可：`installAssets()` 只保证"二进制之外的
 > 文件按原结构拷过来"，而 release 包里有没有 `LICENSE` 属于上游的打包细节、随时可能变。

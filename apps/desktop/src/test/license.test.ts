@@ -101,7 +101,7 @@ describe('随分发携带的第三方声明', () => {
     expect(existsSync(piLicense), 'resources/pi-LICENSE.txt 不见了').toBe(true);
     const text = read(piLicense);
     expect(text).toContain('MIT License');
-    expect(text).toContain('Copyright (c) 2025 Mario Zechner');
+    expect(text).toContain('Copyright (c) 2026 Earendil Inc.');
     // MIT 的关键句：声明必须随"所有副本或实质部分"一起给
     expect(text).toContain(
       'The above copyright notice and this permission notice shall be included in all',
@@ -123,7 +123,7 @@ describe('随分发携带的第三方声明', () => {
 
   it('THIRD_PARTY_NOTICES 登记了 pi 与 DSH（两个真正的上游来源）', () => {
     const notices = read(join(ROOT, 'THIRD_PARTY_NOTICES.md'));
-    for (const name of ['## pi（', '## DeepSeek Harness（', 'Mario Zechner', 'Copyright (c) 2026 DeepSeek']) {
+    for (const name of ['## pi（', '## DeepSeek Harness（', 'Earendil Inc.', 'Copyright (c) 2026 DeepSeek']) {
       expect(notices, `THIRD_PARTY_NOTICES 缺少 ${name}`).toContain(name);
     }
   });

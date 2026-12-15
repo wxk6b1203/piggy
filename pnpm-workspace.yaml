@@ -9,16 +9,17 @@ allowBuilds:
   esbuild: true
   protobufjs: false
 
-# 这几个包是 pi 的发布单元，跟着 pi 的锚定版本走（2026-10-22：1.2.0 → 1.4.0，
-# 与 fetch-pi-standalone.mjs / ci.yml 的锚点保持一致，由 scripts/check-pi-pin.mjs 对账）。
+# 这几个包是 pi 的发布单元，跟着 pi 的锚定版本走（当前 1.10.0，与
+# fetch-pi-standalone.mjs / ci.yml 的锚点保持一致）。
 # 一条只留一个版本：pi 这些包是**同一版一起发**的，留着 `|| 旧版本` 只会掩盖漏改
-# （pnpm 升级时会自动写成并集，要手工收一下）。chord 自 1.2.0 起不再是 coding-agent 的依赖，
-# 这里不再列它。
+# （pnpm 升级时会自动写成并集，要手工收一下）。chord 自 1.2.0 起不再是 coding-agent 的依赖；
+# pi-schema 是 1.10.0 新增的发布单元，也一并列出。
 minimumReleaseAgeExclude:
-  - '@earendil-works/pi-agent-core@1.4.0'
-  - '@earendil-works/pi-ai@1.4.0'
-  - '@earendil-works/pi-coding-agent@1.4.0'
-  - '@earendil-works/pi-telemetry@1.4.0'
-  - '@earendil-works/pi-tui@1.4.0'
-  - '@earendil-works/pi-codemode@1.4.0'
-  - '@earendil-works/pi-mcp@1.4.0'
+  - '@earendil-works/pi-agent-core@1.10.0'
+  - '@earendil-works/pi-ai@1.10.0'
+  - '@earendil-works/pi-coding-agent@1.10.0'
+  - '@earendil-works/pi-codemode@1.10.0'
+  - '@earendil-works/pi-mcp@1.10.0'
+  - '@earendil-works/pi-schema@1.10.0'
+  - '@earendil-works/pi-telemetry@1.10.0'
+  - '@earendil-works/pi-tui@1.10.0'

@@ -139,7 +139,7 @@ describe('关于与许可对话框', () => {
     const pi = qaBody('[data-third-party="pi"]')[0]!;
     expect(pi.textContent).toContain('MIT');
     // 版权人是署名义务的主体，必须在界面上（不只是在仓库文件里）
-    expect(pi.textContent).toContain('Mario Zechner');
+    expect(pi.textContent).toContain('Earendil Inc.');
     const dsh = qaBody('[data-third-party="DeepSeek Harness"]')[0]!;
     expect(dsh.textContent).toContain('DeepSeek');
   });
@@ -204,7 +204,7 @@ describe('关于与许可对话框', () => {
     const copied = writeText.mock.calls[0]![0] as string;
     expect(copied).toContain('Copyright (C) 2026 wxk6b1203');
     expect(copied).toContain('GNU GENERAL PUBLIC LICENSE');
-    expect(copied).toContain('Mario Zechner');
+    expect(copied).toContain('Earendil Inc.');
     expect(toastSuccess).toHaveBeenCalled();
   });
 
