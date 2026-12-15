@@ -22,7 +22,7 @@
  * 只拷二进制会让"导出 HTML"在 full SKU 里直接抛异常。
  *
  * ## 用法
- *   node scripts/fetch-pi-standalone.mjs [--version 0.87.1] [--os darwin] [--arch arm64]
+ *   node scripts/fetch-pi-standalone.mjs [--version 1.10.0] [--os darwin] [--arch arm64]
  * 环境变量：
  *   PI_STANDALONE_URL   资产直链模板（{VERSION}/{OS}/{ARCH}/{ASSET} 占位）
  *   PI_STANDALONE_FILE  本地已下载资产（跳过下载，仅校验+安装）——**自定义 pi 走这条**
@@ -71,11 +71,14 @@ if (!OS_NAME) {
 }
 
 /* 默认版本 = **与 Piggy 一起验证过的那个 pi**（docs/08 §7.1 的成对锚定）。
-   2026-11-07 从 1.4.0 升到 1.5.0（docs/22 §2）：RPC 命令/事件面未变，
-   provider 目录与内置扩展表按 1.5.0 重生成后**数据完全一致**（仅版本头变化）。
-   1.5.0 的破坏性变更在工具参数校验（TypeBox → pi-schema），只影响自定义工具的
-   参数 schema 语义，见 piggy-bridge 的 typecheck 与 docs/22 §2.3。 */
-const VERSION = arg('--version', '1.5.0');
+   2026-12-15 从 1.5.0 升到 1.10.0（docs/15 规矩 171）：`modes/rpc/` 的
+   `rpc-types.ts` 零 diff，扩展 API 只增不删；生成物按 1.10.0 重生成后
+   provider 目录 42 → 44 条（新增 `google-ai-ultra`、`qwen-token-plan-individual-cn`，
+   Qwen Token Plan 改名/换网关、`openai-codex` 去掉 "(legacy)"），内置扩展表仍 4 条。
+   1.10.0 的 Breaking Change 在 codemode（`reachesTools`、`registerPendingNamespace`），
+   只影响自定义工具/扩展；RPC 侧主要行为变化是启动/切换会话时把 diagnostics 写到 stderr、
+   SIGTERM/SIGHUP 也走有序关闭，见 docs/02 §9 与 docs/15 规矩 171。 */
+const VERSION = arg('--version', '1.10.0');
 const OS = arg('--os', OS_NAME);
 const ARCH = arg('--arch', process.arch);
 const ASSET = `pi-${OS}-${ARCH}${OS === 'windows' ? '.zip' : '.tar.gz'}`;

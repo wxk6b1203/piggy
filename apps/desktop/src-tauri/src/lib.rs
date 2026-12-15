@@ -417,7 +417,8 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
-                // 契约事实：pi 不随 stdin EOF 退出——退出前显式关闭全部 worker（防孤儿）
+                // 退出前显式关闭全部 worker：pi 1.10 起 stdin EOF 虽会触发有序关闭，但会等挂起收尾；
+                // 显式 abort→kill 才能保证窗口销毁时不残留 worker（M0 实测 0.86.1 还根本不随 EOF 退出）
                 let app = window.app_handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let state = app.state::<AppState>();

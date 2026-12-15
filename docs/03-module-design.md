@@ -281,7 +281,7 @@ URL 走 **`ShellExecuteW("open", <url>)`**，判据只此一份（`shell_launche
 
 | 文件 | 职责 |
 |---|---|
-| `catalog_generated.rs` | **生成物**：pi v1.5.0 的提供商目录（42 条：id / 展示名 / 默认 baseUrl / 默认协议 / 协议全集 / 密钥环境变量；2026-11-07 按 1.5.0 重生成：**数据与 1.4.0 完全一致**（42 条，仅版本头/commit 变；1.2.0 → 1.4.0 曾有 `kimi-coding` 改 Chat Completions + `/coding/v1`、`opencode-go` 增 `google-generative-ai`）。由 `apps/desktop/scripts/gen-provider-catalog.mjs` 从 pi 源码生成（`types.ts` 的 `KnownProvider`、`providers/all.ts` 的顺序、`providers/*.ts` 的 `createProvider({...})`、`env-api-keys.ts` 的 envMap），`--check` 可复核 |
+| `catalog_generated.rs` | **生成物**：pi v1.10.0 的提供商目录（**44 条**：id / 展示名 / 默认 baseUrl / 默认协议 / 协议全集 / 密钥环境变量；2026-12-15 按 1.10.0 重生成：新增 `google-ai-ultra`（订阅计划，宿主自备 client，不在 `builtinProviders()` 里）与 `qwen-token-plan-individual-cn`；`qwen-token-plan`/`-cn` 改名 Team 并换到 `qwencloudapi.com`/`qianwenaiapi.com`，env 变量拆成 TEAM/INDIVIDUAL 两套；`openai-codex` 名字去掉 `(legacy)`；`KNOWN_APIS` 10 → 11 条（新增 `google-interactions`）。由 `apps/desktop/scripts/gen-provider-catalog.mjs` 从 pi 源码生成（`types.ts` 的 `KnownProvider`、`providers/all.ts` 的顺序、`providers/*.ts` 的 `createProvider({...})`、`env-api-keys.ts` 的 envMap——1.10.0 起 envMap 值可为字符串或字符串数组，脚本两种都解析），`--check` 可复核 |
 | `catalog.rs` | 目录查询 + 列举端点规则（Anthropic 系 `{root}/v1/models`，其余 `{base}/models`，抄 DSH `discovery.ts::listingUrl`）+ 结构性测试 |
 | `overview.rs` | **总览合成**：`内置目录 ∪ auth.json ∪ models.json ∪ 环境变量` → 一行一个提供商，且每个值都带"从哪来"。密钥来源顺序 = pi 的解析顺序（`provider-composer.ts:347-375`：凭据 > models.json 的 apiKey > 环境变量） |
 | `edit.rs` | 写 `models.json` 的 `providers.<id>`：只动界面拥有的字段（name/baseUrl/api/apiKey/models），**未知字段原样保留**；模型行按 id 字段级合并；空串 = 删键（pi 的 schema 对这些键有 `minLength: 1`） |

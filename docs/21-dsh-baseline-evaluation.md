@@ -5,8 +5,8 @@
 >   运行产物 `npx @deepseek-ai/dsh`（`~/.npm/_npx/b86ed90107c62dab`）。
 > - **pi** `1.4.0`（Piggy 锚点）；源码仓 `/Users/wxk/Documents/Project/pi` 已到 `1.5.0+270`，见 §2.1 校正。
 >
-> ⚠️ 2026-11-07 晚：pi 基线已从 1.4.0 升到 **1.5.0**（六锚点 + 生成器 + 契约，见 docs/15 规矩 164）。
-> 本文 §5 的启动/内存实测是在 1.4.0 运行时上做的；1.5.0 的 RPC/事件面未变，数字只作量级参考。
+> ⚠️ 2026-11-07：pi 基线从 1.4.0 升到 **1.5.0**（docs/15 规矩 164）；2026-12-15 又升到 **1.10.0**（docs/15 规矩 171）。
+> 本文 §5 的启动/内存实测是在 1.4.0 运行时上做的；1.5.0 / 1.10.0 的 RPC/事件面未变，数字只作量级参考。
 >
 > 问题（用户）：Piggy 现在以 pi 为基座；**若换成 dsh 为基座，可观测性、性能、执行能力有没有提效？**
 >
@@ -64,8 +64,8 @@
 
 | 项 | 事实 | 影响 |
 |---|---|---|
-| Piggy 锚定 pi `1.4.0`（`apps/desktop/scripts/fetch-pi-standalone.mjs:74`、`check-pi-pin.mjs`） | 本机 `pi --version` = 1.4.0 | pi 侧结论按 1.4.0 运行时口径 |
-| `pi/` 源码仓 = `1.5.0+270` | 比 pin 新 270 个提交 | 引用 pi 源码的 `file:line` 可能略前于 1.4.0；方向不受影响 |
+| Piggy 锚定 pi `1.4.0`（评估当时；2026-12-15 现为 `1.10.0`，`apps/desktop/scripts/fetch-pi-standalone.mjs`、`check-pi-pin.mjs`） | 评估当时本机 `pi --version` = 1.4.0 | pi 侧结论按 1.4.0 运行时口径 |
+| `pi/` 源码仓 = `1.5.0+270`（评估当时） | 比当时的 pin 新 270 个提交 | 引用 pi 源码的 `file:line` 可能略前于 1.4.0；方向不受影响 |
 | dsh | `0.2.2-rc.1`，developer preview | 能力可能在 rc 间变动；README 明写 "THERE WILL BE COMPATIBILITY-BREAKING CHANGES" |
 
 ### 2.2 测量方法（可复现）
@@ -491,7 +491,7 @@ Piggy 的 Fleet（`fleet.rs`）是宿主侧对**外部 pi 进程**的编排；ds
 - 性能门禁：`benchmarks/session-open/session-open.bench.ts`、`benchmarks/long-session-browser/long-session.bench.ts`
 - 回放：`vitest.snapshot.config.ts:28-33`、`test-support/llm-replay/README.md:78`
 
-**pi**（`/Users/wxk/Documents/Project/pi`，1.5.0+270；运行时按 1.4.0）
+**pi**（`/Users/wxk/Documents/Project/pi`，评估当时 1.5.0+270；运行时按 1.4.0；2026-12-15 锚点已升到 1.10.0）
 
 - RPC：`packages/coding-agent/docs/rpc.md`、`docs/rpc-commands.md`、`src/modes/rpc/rpc-types.ts`
 - 事件/统计：`packages/coding-agent/src/core/agent-session.ts:4350`（全量重扫）

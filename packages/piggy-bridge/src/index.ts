@@ -12,7 +12,7 @@
  * 那会把桥接数据写进会话、污染上下文、按 token 计费（docs/06 §4.2 已论证）。
  *
  * ## API 依据（均核对自本机实物，不是推测）
- * - pi 0.87.1 `dist/core/extensions/types.d.ts`：
+ * - pi 0.87.1 `dist/core/extensions/types.d.ts`（2026-12-15 对 1.10.0 重跑 `tsc --noEmit` 仍零错误）：
  *   `registerCommand(name, { description?, handler })` 是**对象形参**（不是 `(name, fn)`）；
  *   UI 在 `ctx.ui` 上（`setEditorText` / `setWidget(key, content, options)` / `notify`）；
  *   跨扩展通道是 `pi.events: EventBus { on(channel, handler), emit(channel, data) }`。

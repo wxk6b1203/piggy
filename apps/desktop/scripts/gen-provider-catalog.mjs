@@ -74,10 +74,17 @@ for (const f of readdirSync(apiDir)) {
 
 /* ---------- 4. env-api-keys.ts → provider → 环境变量 ---------- */
 const envTs = readFileSync(join(ai, 'env-api-keys.ts'), 'utf8');
+/* provider → 环境变量列表。1.10.0 起 envMap 的值可以是字符串**或**字符串数组
+   （Qwen Token Plan 拆出了 team/individual 两套变量，旧变量作为回退），所以
+   这里统一存列表，不再假设一对一。 */
 const envMap = new Map();
-const mapBody = /const envMap: Record<string, string> = \{([\s\S]*?)\n\t\};/.exec(envTs)?.[1] ?? '';
-// 键有时带引号（"ant-ling"）有时不带（openai）——两种都要认，否则会静默漏掉一半
-for (const m of mapBody.matchAll(/"?([\w-]+)"?:\s*"(\w+)"/g)) envMap.set(m[1], m[2]);
+const mapBody = /const envMap[^=]*=\s*\{([\s\S]*?)\n\t\};/.exec(envTs)?.[1] ?? '';
+// 键有时带引号（"ant-ling"）有时不带（openai）；值可能是 "NAME" 或 ["A", "B"] ——都要认，
+// 否则会静默漏掉一半（2026-12-15 升级 1.10.0 时实测：旧正则读 array 值，map 直接空了）。
+for (const m of mapBody.matchAll(/^\s*"?(?<key>[\w-]+)"?:\s*(?<val>"[^"]*"|\[[^\]]*\])\s*,?\s*$/gm)) {
+  const names = [...m.groups.val.matchAll(/"(\w+)"/g)].map((x) => x[1]);
+  if (names.length > 0) envMap.set(m.groups.key, names);
+}
 // 特例分支（不查 envMap，写在函数体里；里面用的是常量名，要解开）
 const consts = new Map();
 for (const m of envTs.matchAll(/^const (\w+_ENV) = "(\w+)";$/gm)) consts.set(m[1], m[2]);
@@ -122,6 +129,15 @@ function resolveBaseUrl(body, src) {
 // 源码里读不到 name/api 就在这里显式列出，并注明出处——不做猜测。
 const MANUAL = {
   radius: { name: 'Radius', api: 'pi-messages' }, // providers/radius.ts:23-25,34（options.name ?? "Radius" / piMessagesApi()）
+  /* 1.9.1 新增的订阅计划提供商：不在 `builtinProviders()` 里（要宿主自带 Google client，
+     见 providers/google-ai-ultra.ts 头注释），KnownProvider 里有它 → 走下面的兜底分支。
+     名称/地址/协议从该文件手工摘出（与 radius 同一处理方式，出处写在这里）。 */
+  'google-ai-ultra': {
+    name: 'Google AI Ultra plan',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    api: 'google-interactions',
+    apis: ['google-interactions'],
+  },
 };
 const rows = [];
 for (const file of order) {
@@ -154,7 +170,7 @@ for (const file of order) {
   const PREFER = ['openai-completions', 'openai-responses', 'anthropic-messages'];
   const uniq = [...new Set(apis)];
   const api = PREFER.find((p) => uniq.includes(p)) ?? uniq[0] ?? manual.api ?? '';
-  const envAll = special.get(id) ?? (envMap.has(id) ? [envMap.get(id)] : []);
+  const envAll = special.get(id) ?? envMap.get(id) ?? [];
   // anthropic 一个分支列了三个变量；pi 取密钥时会跳过 ANTHROPIC_AUTH_TOKEN
   // （env-api-keys.ts getEnvApiKey：`envKeys.find(k => k !== ANTHROPIC_AUTH_TOKEN_ENV)`），
   // 所以展示/探测都用 *_API_KEY 那个，别把 Bearer token 当成 API key。
@@ -165,8 +181,16 @@ for (const file of order) {
 const have = new Set(rows.map((r) => r.id));
 for (const id of knownProviders) {
   if (have.has(id)) continue;
-  const envAll = envMap.has(id) ? [envMap.get(id)] : [];
-  rows.push({ id, name: MANUAL[id]?.name ?? id, baseUrl: '', api: MANUAL[id]?.api ?? '', envVar: envAll[0] ?? '', envAll, apis: [] });
+  const envAll = envMap.get(id) ?? [];
+  rows.push({
+    id,
+    name: MANUAL[id]?.name ?? id,
+    baseUrl: MANUAL[id]?.baseUrl ?? '',
+    api: MANUAL[id]?.api ?? '',
+    envVar: envAll[0] ?? '',
+    envAll,
+    apis: MANUAL[id]?.apis ?? [],
+  });
 }
 
 /* ---------- 1b. KnownApi 联合 → 合法协议 id 全集 ---------- */

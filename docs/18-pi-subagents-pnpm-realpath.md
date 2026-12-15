@@ -4,7 +4,7 @@
 > **状态（2026-09-23 结案）**：上游已独立发现并修复 —— 报告
 > [#2409](https://github.com/nicobailon/pi-subagents/pull/2409)、修复
 > [#2413](https://github.com/nicobailon/pi-subagents/pull/2413)（标题 `fix: resolve host peer aliases through symlinks`），
-> **且该修复已随 pi-subagents 0.71.0 发布**。本机现在是 0.71.0，**不需要任何本地补丁**。
+> **且该修复已随 pi-subagents 0.71.0 发布**。本机现在是 0.90.0（2026-12-15 复核；RPC v1 未变，C12–C15 在 pi 1.10.0 上全绿），**不需要任何本地补丁**。
 > 本文保留完整根因与复现（§1–§3、§5），§4 记录当时的临时补丁与其结局。
 >
 > ⚠️ 一处曾经的误判，写下来免得再踩：我一度以为"0.71.0 仍含旧代码"，依据是

@@ -17,7 +17,7 @@ before non-trivial changes skim `docs/15-handoff.md` §3, a 150+ item list of "l
 
 - Node ≥ 20 (dev + CI use 24), pnpm 11.24.0 (`packageManager`), Rust stable with the Tauri 2 toolchain.
 - `pnpm install` — pnpm workspace covering `apps/*` and `packages/*`.
-- `pi` is an external runtime anchored at **1.5.0**; six anchors are reconciled by
+- `pi` is an external runtime anchored at **1.10.0**; six anchors are reconciled by
   `node apps/desktop/scripts/check-pi-pin.mjs`. Discovery order: explicit path in settings → `PI_BIN`
   → bundled standalone (full SKU) → `PATH`.
 - Optional: system Chrome for the browser gates; `pnpm --filter @piggy/desktop exec playwright install chromium`

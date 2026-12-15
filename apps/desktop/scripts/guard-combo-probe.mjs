@@ -40,6 +40,9 @@
  * （`pi --help`：`--no-extensions, -ne  Disable extension discovery and built-in extensions
  *  (explicit -e paths still work)`，所以显式 `-e` 不受影响）。
  *
+ * 依赖：守卫的档位走 spawn 期环境变量 `PIGGY_PERMISSION_MODE=workspace` +
+ * `PIGGY_PERMISSION_TOOLS=read,grep,find,ls,write,edit`（脚本自己带上；Rust 侧会写档位文件）。
+ *
  * 用法：
  *   node apps/desktop/scripts/guard-combo-probe.mjs
  *   PI_BIN=/path/to/pi node apps/desktop/scripts/guard-combo-probe.mjs
@@ -139,7 +142,18 @@ function turn(prompt) {
     ],
     {
       cwd: ROOT,
-      env: { ...process.env, PIGGY_GUARD_ROOTS: ROOT, NO_COLOR: '1' },
+      /* 2026-11-07 起守卫的档位真相是 `~/.piggy/permission/<tab>.json`（Piggy 的 Rust 侧写），
+         没有文件时退回 spawn 期环境变量，**两样都没有就 fail-closed 拒绝所有工具**。
+         这个探针直接起 pi，不经 Rust，所以必须自己带上 spawn 期的两个变量 ——
+         只传 `--tools` 的话守卫会把 write/edit 也拒掉（2026-12-15 升级 1.10.0 实跑发现：
+         本脚本自 2026-11-07 起一直没带这两个变量，三条断言全红）。 */
+      env: {
+        ...process.env,
+        PIGGY_GUARD_ROOTS: ROOT,
+        PIGGY_PERMISSION_MODE: 'workspace',
+        PIGGY_PERMISSION_TOOLS: 'read,grep,find,ls,write,edit',
+        NO_COLOR: '1',
+      },
       encoding: 'utf8',
       timeout: 120_000,
       maxBuffer: 32 * 1024 * 1024,

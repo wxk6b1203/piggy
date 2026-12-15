@@ -38,7 +38,7 @@ Piggy 实现约定：
 启动时执行 `pi --version` 并**显示**它（设置页「运行」页签的"当前生效"那一行），
 但**没有**"低于锚点就阻止建会话"这道门禁 —— 2026-10-09 复查：全仓没有任何 semver 比较，
 `--version` 只被存进 `PiBinary.version` 供显示。这是刻意保留的状态：
-0.87.1 → 1.1.0 → 1.2.0 → 1.4.0 → 1.5.0 的 RPC/事件/会话条目面实测无破坏（1.2.0 的 `modes/rpc/` 与 1.1.0 **零 diff**；1.4.0 的 `modes/rpc/` 与扩展 `types.ts` 相对 1.2.0 同样**零 diff**；docs/15 规矩 132/156），
+0.87.1 → 1.1.0 → 1.2.0 → 1.4.0 → 1.5.0 → 1.10.0 的 RPC/事件/会话条目面实测无破坏（1.2.0 的 `modes/rpc/` 与 1.1.0 **零 diff**；1.4.0 的 `modes/rpc/` 与扩展 `types.ts` 相对 1.2.0 同样**零 diff**；1.10.0 的 `modes/rpc/rpc-types.ts` 相对 1.5.0 **零 diff**，扩展 `types.ts` 只增不删；docs/15 规矩 132/156/171），
 而版本门禁会在"用户自己装了更新的 pi"时挡住一个其实能用的组合。
 未找到二进制时进入引导页（含 `curl -fsSL https://pi.dev/install.sh | sh` 与
 `npm install -g --ignore-scripts @earendil-works/pi-coding-agent` 两种安装指引）。
@@ -356,7 +356,7 @@ pi `AgentSession` 的原文：
 ### 7.5 崩溃、退出与恢复
 
 - 会话文件由 pi 写盘（时机见 §6.1 懒落盘）：worker 崩溃不损坏文件；恢复 = respawn + `switch_session` + 游标补齐（§6.4）；
-- **pi 不随 stdin EOF 退出【M0 契约实测】**：宿主强杀后 worker 存活成孤儿。因此 Piggy 退出必须走显式 shutdown（abort→kill，已实现于窗口销毁钩子）；开发期 `kill -9` 宿主后需手动清理孤儿；
+- **stdin EOF、SIGTERM、SIGHUP 都会触发 pi 的有序关闭**（pi 1.5+ 的 `docs/rpc.md`；2026-12-15 在 pi 1.10.0 上实测：`stdin.end()` 后进程约 28ms 内 exit 0）。1.10.0 起关闭会**等挂起工作收尾**（dispose 完成前不退），已开始的关闭不被一次 EOF/信号打断，只有第二个信号强制退出。Piggy 仍走显式 shutdown（`abort` 2s 宽限 → kill）以控制时序；**M0（0.86.1）"pi 不随 EOF 退出"的记录已过期**；
 - 正在流式中的生成会丢失（预期行为，UI 明示）；
 - 应用退出走 01 §2.3 的优雅停机序列。
 
@@ -390,7 +390,7 @@ Rust 把 `extension_ui_request` 原样转发前端；前端 `features/dialogs` �
 
 另注意协议列出 RPC 模式下退化/不支持的 UI 方法（`custom()` 恒 undefined 等）——piggy-bridge 扩展（06 §4）设计时必须遵守：`ctx.mode === "rpc"`、`ctx.hasUI === true`，仅使用上表能力。
 
-## 9. 契约测试清单【M0 已实测 ✅ 2026-09-22，pi 0.86.1 / macOS；C12–C14 于 2026-09-23 补测，pi 0.87.1 + pi-subagents 0.70.1；**2026-10-22 在 pi 1.4.0 上重跑全绿 16/16**；**2026-11-07 在 pi 1.5.0 上重跑同样 16/16**（与 1.2.0 时代的 16 条相同；C11 未实现，C16 预热 worker 复用已随该功能一起删除，见 docs/05 §5.7）】
+## 9. 契约测试清单【M0 已实测 ✅ 2026-09-22，pi 0.86.1 / macOS；C12–C14 于 2026-09-23 补测，pi 0.87.1 + pi-subagents 0.70.1；**2026-10-22 在 pi 1.4.0 上重跑全绿 16/16**；**2026-11-07 在 pi 1.5.0 上重跑同样 16/16**；**2026-12-15 在 pi 1.10.0 上重跑同样 16/16**（本机 pi-subagents 0.90.0；与 1.2.0 时代的 16 条相同；C11 未实现，C16 预热 worker 复用已随该功能一起删除，见 docs/05 §5.7）】
 
 实现：`src-tauri/tests/contract.rs`（`pnpm test:contract`）。结论已回填下表；C11 留待 M1。
 
@@ -407,7 +407,7 @@ Rust 把 `extension_ui_request` 原样转发前端；前端 `features/dialogs` �
 | C9 | `prompt.images` | ✅ 受理成功（anthropic-messages 兼容 provider 实测） |
 | C10 | idle 状态 abort | ✅ 立即 success（data=null） |
 | C11 | 就地分支导航 RPC 入口 | ⏳ M1（04 §4.5） |
-| C12 | `-e piggy-bridge.js` + `/piggy:status` 数据面 | ✅ 实测（0.70.1 与 **0.71.0** 各一轮）：载荷经 `extension_ui_request{method:set_editor_text, text:"PIGGY:1:{…}"}` 回传，`ok:true` + 真实 `fleet`/`asyncSnapshot`；`setWidget`(widgetKey=`piggy-fleet`) 与 `notify` 同时到达；**扩展命令不消耗 token**（无 message_start/agent_start） |
+| C12 | `-e piggy-bridge.js` + `/piggy:status` 数据面 | ✅ 实测（0.70.1、**0.71.0**、**0.90.0** 各一轮）：载荷经 `extension_ui_request{method:set_editor_text, text:"PIGGY:1:{…}"}` 回传，`ok:true` + 真实 `fleet`/`asyncSnapshot`；`setWidget`(widgetKey=`piggy-fleet`) 与 `notify` 同时到达；**扩展命令不消耗 token**（无 message_start/agent_start） |
 | C13 | 无 pi-subagents 时 bridge 降级 | ✅ 实测：`PI_CODING_AGENT_DIR` 指向空目录 → `{kind:"status",ok:false,error:"pi-subagents 未安装"}`；顺带证明 pi 在**无凭据的空配置**下仍能启动 RPC 并执行扩展命令 |
 | C14 | A 层 lane 机制（DAG/settle/结果收集） | ✅ 实测两 lane DAG：a settle 后 b 才就绪 → `{upstream}` 注入 a 的真实输出 → b 回复 BRAVO-OK → run 转 Done。**顺带修掉一个真 bug**：`get_messages` 的 data 是 `{"messages":[…]}` 而非裸数组，旧的 `last_assistant_text` 只认裸数组 → 每条 lane 结果恒为空、下游永远"(无输出)"（docs/15 规矩 15） |
 
@@ -417,7 +417,9 @@ Rust 把 `extension_ui_request` 原样转发前端；前端 `features/dialogs` �
 实测额外发现的协议事实（已回填正文）：
 
 - **会话文件懒落盘**（§6.1）：session 文件路径在 spawn 后即分配，但**首个 LLM 回合完成才写盘**；bash-only 追加只进内存。依赖文件存在性的功能（列表扫描/互斥/恢复）必须容忍“已分配未落盘”状态；
-- **pi 不随 stdin EOF 退出**（§7.5）：宿主被强杀后 worker 成为孤儿——Piggy 必须在窗口销毁时显式 shutdown 全部 worker（已实现，lib.rs `on_window_event`）；
+- **stdin EOF / SIGTERM / SIGHUP 触发有序关闭**（§7.5；pi 1.10.0 实测；1.10 会等挂起的收尾再退）：宿主被强杀时管道 EOF 也会让 pi 自行退出，但 Piggy 仍显式 shutdown 全部 worker（lib.rs `on_window_event`）以保证顺序；
+- **`new_session` / `switch_session` / `fork` / `clone` 的响应与事件顺序**（pi 1.6.0 起）：RPC 模式在 `session_start` 处理器之前就订阅了事件，所以扩展在 `session_start` 里 append 的条目（`entry_appended`）现在也会送到客户端；同时 `new_session` 等命令内部不再二次 `rebindSession`（由 runtimeHost 回调统一处理）。Piggy 的 `trajectory` 已忽略未知/重复条目，`messages` 忽略 `entry_appended`；
+- **诊断信息走 stderr**：会话切换/新建时若 `models.json` 等有警告，pi 写到 stderr（不再混进 RPC 的 stdout）；Piggy 的 stderr 环形缓冲只用于崩溃诊断，不受影响；
 - `message_end` 对 **system** 角色消息也会发出（前端跳过渲染）；
 - 事件序列实测（一次工具回合）：`agent_start → (turn_start → message_start/end ×N → tool_execution_* → turn_end)×2 → agent_end → agent_settled`，user/toolResult/system 均走 message_start/end；
 - **`get_messages` 的 data 是 `{"messages":[…]}`**（不是裸数组），`/piggy:*` 之外的所有消费方都要按这个形状读（C14 实测踩到）。
